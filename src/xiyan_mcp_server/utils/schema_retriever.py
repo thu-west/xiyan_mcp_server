@@ -6,6 +6,8 @@ Schema 检索服务模块
 import asyncio
 import json
 import logging
+import threading
+import time
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 import numpy as np
@@ -33,6 +35,7 @@ class SchemaRetriever:
         config: dict,
         db_source=None,
         stage2_filter=None,
+        tagvals_cache_ttl: float = 300,
     ):
         """
         初始化检索服务
@@ -48,6 +51,7 @@ class SchemaRetriever:
                 - stage2: 二级筛选配置，含 enabled / stage1_top_n / stage2_top_m
             db_source: 数据库源对象（可选，用于延迟加载列信息）
             stage2_filter: Stage2Filter 实例（可选，启用二级筛选时必须传入）
+            tagvals_cache_ttl: FT.TAGVALS 结果缓存 TTL（秒），默认 300
         """
         self.redis = redis_client
         self.embedding_service = embedding_service
@@ -56,6 +60,11 @@ class SchemaRetriever:
         self.index_name = config.get("index_name", "xiyan_schema")
         self.top_k = config.get("top_k", 5)
         self.score_threshold = config.get("score_threshold", 0.6)
+
+        # FT.TAGVALS 结果缓存：((完整标签列表), 过期 monotonic 时间)
+        self.tagvals_cache_ttl = tagvals_cache_ttl
+        self._tagvals_cache: Optional[Tuple[List[str], float]] = None
+        self._tagvals_lock = threading.Lock()
 
         # 二级筛选配置
         stage2_cfg = config.get("stage2", {}) or {}
@@ -108,6 +117,48 @@ class SchemaRetriever:
             if self.stage3_table_descriptions:
                 logger.info(f"Stage3 描述已加载: {len(self.stage3_table_descriptions)} 张表 (from {stage3_dir})")
 
+    def _get_cached_database_tags(self) -> Optional[List[str]]:
+        """读取未过期的 FT.TAGVALS 缓存（线程安全），未命中或过期返回 None"""
+        with self._tagvals_lock:
+            cached = self._tagvals_cache
+            if cached is None:
+                return None
+            tags, expire_at = cached
+            if time.monotonic() < expire_at:
+                return tags
+        return None
+
+    def _get_all_database_tags(self) -> List[str]:
+        """获取 FT.TAGVALS 的完整结果（带 TTL 缓存；查询失败或结果为空时不写入缓存）"""
+        cached = self._get_cached_database_tags()
+        if cached is not None:
+            return cached
+
+        try:
+            all_tags = self.redis.execute_command("FT.TAGVALS", self.index_name, "database")
+        except Exception as e:
+            logger.warning(f"获取标签失败: {e}")
+            return []
+        if not all_tags:
+            return []
+
+        tags = [tag.decode() if isinstance(tag, bytes) else tag for tag in all_tags]
+        if not tags:
+            return []
+
+        expire_at = time.monotonic() + self.tagvals_cache_ttl
+        with self._tagvals_lock:
+            self._tagvals_cache = (tags, expire_at)
+        return tags
+
+    @staticmethod
+    def _match_database_tags(prefix: str, all_tags: List[str]) -> List[str]:
+        """按不区分大小写的前缀过滤标签（每次调用实时计算）"""
+        prefix_lower = prefix.lower()
+        matched = [tag for tag in all_tags if tag.lower().startswith(prefix_lower)]
+        logger.info(f"系统前缀 '{prefix}' (小写: {prefix_lower}) 匹配到标签: {matched}")
+        return matched
+
     def _get_matched_database_tags(self, prefix: str) -> List[str]:
         """
         从 Redis 获取所有匹配前缀的 database 标签
@@ -117,20 +168,23 @@ class SchemaRetriever:
         这里使用不区分大小写的前缀匹配。
         """
         try:
-            # 使用 FT.TAGVALS 获取所有 database 字段的值
-            all_tags = self.redis.execute_command("FT.TAGVALS", self.index_name, "database")
+            all_tags = self._get_all_database_tags()
             if not all_tags:
                 return []
+            return self._match_database_tags(prefix, all_tags)
+        except Exception as e:
+            logger.warning(f"获取标签失败: {e}")
+            return []
 
-            # 使用不区分大小写的前缀匹配
-            prefix_lower = prefix.lower()
-            matched = [
-                tag.decode() if isinstance(tag, bytes) else tag
-                for tag in all_tags
-                if (tag.decode() if isinstance(tag, bytes) else tag).lower().startswith(prefix_lower)
-            ]
-            logger.info(f"系统前缀 '{prefix}' (小写: {prefix_lower}) 匹配到标签: {matched}")
-            return matched
+    async def _get_matched_database_tags_async(self, prefix: str) -> List[str]:
+        """异步版本：缓存未命中时把 FT.TAGVALS 查询放入线程池执行"""
+        try:
+            all_tags = self._get_cached_database_tags()
+            if all_tags is None:
+                all_tags = await asyncio.to_thread(self._get_all_database_tags)
+            if not all_tags:
+                return []
+            return self._match_database_tags(prefix, all_tags)
         except Exception as e:
             logger.warning(f"获取标签失败: {e}")
             return []
@@ -272,13 +326,18 @@ class SchemaRetriever:
         query_bytes = np.array(query_embedding, dtype=np.float32).tobytes()
 
         # 构建过滤条件
-        matched_tags = self._get_matched_database_tags(system_prefix) if system_prefix else []
+        matched_tags = (
+            await self._get_matched_database_tags_async(system_prefix)
+            if system_prefix else []
+        )
         filter_str = self._build_filter_str(database, system_prefix, matched_tags)
 
-        # 执行查询
+        # 执行查询（Redis KNN 为同步调用，移出事件循环）
         try:
             query_obj = self._build_knn_query(k, filter_str)
-            results = self._search_redis(query_obj, query_bytes)
+            results = await asyncio.to_thread(
+                self._search_redis, query_obj, query_bytes
+            )
             return self._parse_search_results(results, ignore_threshold)
         except Exception as e:
             logger.error(f"检索失败: {e}")
@@ -535,5 +594,6 @@ class SchemaRetriever:
             )
             meta["stage1_tables"] = final_table_names
 
-        sub_schema = self.build_sub_schema(final_table_names)
+        # build_sub_schema 内的延迟加载会同步查 DB，放入线程池避免阻塞事件循环
+        sub_schema = await asyncio.to_thread(self.build_sub_schema, final_table_names)
         return final_table_names, sub_schema, meta

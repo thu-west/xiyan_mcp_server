@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -248,3 +249,116 @@ class TestRetrieveAndBuild:
         assert stage2_filter.filter.await_args.kwargs["deadline"] is deadline
         assert meta["stage2_tables"] == ["db1.t1"]
         assert meta["stage2_model"] == "stage2-model"
+
+    @pytest.mark.asyncio
+    async def test_build_sub_schema_runs_in_worker_thread(self, retriever):
+        loop_thread = threading.get_ident()
+        seen_threads = []
+
+        def _build(table_names):
+            seen_threads.append(threading.get_ident())
+            return "sub"
+
+        with patch.object(
+            retriever,
+            "retrieve_table_names_async",
+            new=AsyncMock(return_value=["db1.t1"]),
+        ), patch.object(retriever, "build_sub_schema", side_effect=_build):
+            names, sub_schema, meta = await retriever.retrieve_and_build("query")
+
+        assert names == ["db1.t1"]
+        assert sub_schema == "sub"
+        assert seen_threads and seen_threads[0] != loop_thread
+
+
+class TestTagvalsCache:
+    """FT.TAGVALS 结果 TTL 缓存"""
+
+    def test_cache_hit_queries_redis_once(self, retriever, mock_redis):
+        mock_redis.execute_command.return_value = [b"cockroachdb_metrics", b"other_db"]
+        assert retriever._get_matched_database_tags("cockroach") == ["cockroachdb_metrics"]
+        assert retriever._get_matched_database_tags("cockroach") == ["cockroachdb_metrics"]
+        assert mock_redis.execute_command.call_count == 1
+
+    def test_prefix_matching_computed_per_call(self, retriever, mock_redis):
+        mock_redis.execute_command.return_value = [b"cockroachdb_metrics", b"other_db"]
+        assert retriever._get_matched_database_tags("cockroach") == ["cockroachdb_metrics"]
+        assert retriever._get_matched_database_tags("other") == ["other_db"]
+        assert retriever._get_matched_database_tags("missing") == []
+        assert mock_redis.execute_command.call_count == 1
+
+    def test_ttl_expiry_requeries_redis(self, mock_redis, mock_embed):
+        ms = MSchema(db_id="db1")
+        retriever = SchemaRetriever(
+            mock_redis,
+            mock_embed,
+            ms,
+            {"index_name": "test_idx", "top_k": 5, "score_threshold": 0.6},
+            tagvals_cache_ttl=0.05,
+        )
+        mock_redis.execute_command.return_value = [b"cockroachdb_metrics"]
+        assert retriever._get_matched_database_tags("cockroach") == ["cockroachdb_metrics"]
+        time.sleep(0.1)
+        assert retriever._get_matched_database_tags("cockroach") == ["cockroachdb_metrics"]
+        assert mock_redis.execute_command.call_count == 2
+
+    def test_failure_not_cached(self, retriever, mock_redis):
+        mock_redis.execute_command.side_effect = [
+            Exception("redis down"),
+            [b"cockroachdb_metrics"],
+        ]
+        assert retriever._get_matched_database_tags("cockroach") == []
+        assert retriever._get_matched_database_tags("cockroach") == ["cockroachdb_metrics"]
+        assert mock_redis.execute_command.call_count == 2
+
+    def test_empty_result_not_cached(self, retriever, mock_redis):
+        mock_redis.execute_command.side_effect = [
+            [],
+            [b"cockroachdb_metrics"],
+        ]
+        assert retriever._get_matched_database_tags("cockroach") == []
+        assert retriever._get_matched_database_tags("cockroach") == ["cockroachdb_metrics"]
+        assert mock_redis.execute_command.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_async_path_cache_miss_queries_in_worker_thread(
+        self, retriever, mock_redis
+    ):
+        loop_thread = threading.get_ident()
+        seen_threads = []
+
+        def _execute(*args, **kwargs):
+            seen_threads.append(threading.get_ident())
+            return [b"cockroachdb_metrics"]
+
+        mock_redis.execute_command.side_effect = _execute
+        assert await retriever._get_matched_database_tags_async("cockroach") == [
+            "cockroachdb_metrics"
+        ]
+        assert seen_threads and seen_threads[0] != loop_thread
+
+        # 第二次命中缓存，不再查询 Redis
+        assert await retriever._get_matched_database_tags_async("cockroach") == [
+            "cockroachdb_metrics"
+        ]
+        assert len(seen_threads) == 1
+
+
+class TestRetrieveAsyncOffload:
+    """retrieve_async 中的同步 I/O 移出事件循环"""
+
+    @pytest.mark.asyncio
+    async def test_redis_search_runs_in_worker_thread(self, retriever, mock_redis):
+        loop_thread = threading.get_ident()
+        seen_threads = []
+
+        def _search(query_obj, query_params=None):
+            seen_threads.append(threading.get_ident())
+            results = MagicMock()
+            results.docs = [_make_doc("t1", "db1", 0.1)]
+            return results
+
+        mock_redis.ft.return_value.search.side_effect = _search
+        result = await retriever.retrieve_async("query")
+        assert [item["table_name"] for item in result] == ["t1"]
+        assert seen_threads and seen_threads[0] != loop_thread
