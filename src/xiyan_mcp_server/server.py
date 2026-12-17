@@ -1286,6 +1286,7 @@ async def call_xiyan(
                 stage2_enabled=stage2_enabled,
                 stage1_top_n=stage1_n,
                 stage2_top_m=stage2_m,
+                deadline=deadline,
             )
             filtered_table_names = table_names[:]  # 复制一份
             logger.info(f"Schema 过滤：检索到 {len(table_names)} 个表: {table_names}")
@@ -1707,7 +1708,8 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                 table_names, sub_schema, retrieval_meta = await retriever.retrieve_and_build(
                     query,
                     database=global_db_config.get("database"),
-                    system_prefix=global_system_prefix
+                    system_prefix=global_system_prefix,
+                    deadline=deadline,
                 )
                 filtered_table_names = table_names[:]
                 logger.info(f"Schema 过滤：检索到 {len(table_names)} 个表: {table_names}")
