@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import logging
-import os
 import signal
 from datetime import datetime
 from typing import Dict, Optional
@@ -11,7 +10,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from mcp.server import FastMCP
 from mcp.types import TextContent
 
-from . import config, lifespan, resources, schema_env, sql_pipeline, state
+from . import config, http_routes, lifespan, resources, schema_env, sql_pipeline, state
 from .database_env import DataBaseEnv
 from .runtime import (
     Deadline, DeadlineExceeded, ErrorCode, ServiceError,
@@ -710,61 +709,6 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
         return [TextContent(type="text", text=f"HDFS 上传失败: {str(e)}")]
 
 
-def _add_health_routes(mcp_app):
-    """在 MCP app 上直接添加健康检查端点
-    
-    提供：
-    - /health/live: 存活检查
-    - /health/ready: 就绪检查（考虑初始化和 draining 状态）
-    - /metrics: 运行时指标（JSON 格式）
-    
-    注意：不能用 Mount 包裹 MCP app，否则 MCP SDK 的 lifespan 不会被触发。
-    """
-    from starlette.routing import Route
-    from starlette.responses import JSONResponse, PlainTextResponse
-    
-    async def health_live(request):
-        return PlainTextResponse("ok")
-    
-    async def health_ready(request):
-        rc = state.runtime_controller
-        if lifespan.runtime_init_error is not None and not lifespan.lifespan_initialized:
-            return PlainTextResponse("init failed", status_code=503)
-        if rc is None:
-            return PlainTextResponse("initializing", status_code=503)
-        if rc.is_ready:
-            return PlainTextResponse("ready")
-        return PlainTextResponse("not ready", status_code=503)
-    
-    async def metrics_endpoint(request):
-        rc = state.runtime_controller
-        if rc is None:
-            return JSONResponse({"error": "not initialized"}, status_code=503)
-        return JSONResponse(rc.get_metrics_snapshot())
-    
-    # 直接在 MCP app 的 router 中插入健康检查路由（优先匹配）
-    health_routes = [
-        Route("/health/live", health_live),
-        Route("/health/ready", health_ready),
-        Route("/metrics", metrics_endpoint),
-    ]
-    # 插入到路由列表开头，确保优先匹配
-    mcp_app.router.routes = health_routes + mcp_app.router.routes
-    return mcp_app
-
-
-def _get_allowed_hosts() -> list:
-    """从环境变量或配置获取允许的 Host 列表
-    
-    环境变量 ALLOWED_HOSTS 用逗号分隔。
-    默认允许所有 Host（向后兼容）。
-    """
-    env_hosts = os.getenv("ALLOWED_HOSTS", "")
-    if env_hosts:
-        return [h.strip() for h in env_hosts.split(",") if h.strip()]
-    return ["*"]
-
-
 def main():
     import uvicorn
 
@@ -795,13 +739,13 @@ def main():
         app = mcp.streamable_http_app()
 
         # 添加健康检查路由（直接插入 router，不影响 SDK lifespan）
-        _add_health_routes(app)
+        http_routes.add_health_routes(app)
 
         # 服务启动时即初始化运行时组件（不等第一个 MCP 会话）
         lifespan.wrap_app_with_runtime_init(app)
 
         # 添加 TrustedHostMiddleware（Host 白名单）
-        allowed_hosts = _get_allowed_hosts()
+        allowed_hosts = http_routes.get_allowed_hosts()
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
         logger.info(f"Host 白名单: {allowed_hosts}")
 

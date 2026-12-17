@@ -6,7 +6,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from xiyan_mcp_server import lifespan, server
+from xiyan_mcp_server import http_routes, lifespan, server
 from xiyan_mcp_server import config, schema_env, state
 
 
@@ -110,7 +110,7 @@ def _build_app():
         lifespan_events.append("exit")
 
     app = Starlette(lifespan=original_lifespan)
-    server._add_health_routes(app)
+    http_routes.add_health_routes(app)
     lifespan.wrap_app_with_runtime_init(app)
     return app, lifespan_events
 
