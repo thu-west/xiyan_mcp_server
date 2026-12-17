@@ -511,23 +511,41 @@ if schema_filter_enabled:
 
 logger.info("正在初始化 FastMCP...")
 
-# ── Lifespan 上下文管理器：初始化运行时组件（幂等，仅首次 session 执行） ──
-# 注意：FastMCP 的 lifespan 是 per-session 的（每次客户端 initialize 触发一次），
-# 不是 per-server。因此初始化必须幂等，清理不能在 session 结束时执行。
+# ── 运行时组件初始化（进程内只执行一次） ──
+# FastMCP 的 lifespan 是 per-session 的（每次客户端 initialize 触发一次），不是 per-server。
+# 因此：
+# - streamable-http 模式下，在 HTTP 服务启动时就初始化（见 _wrap_app_with_runtime_init），
+#   /health/ready 不必等到第一个 MCP 会话；
+# - 各 session 的 lifespan 仍会调用 _ensure_runtime_initialized()（stdio / sse 模式靠它初始化），
+#   已初始化时直接返回；初始化过程加锁，多个会话同时到达也只初始化一次；
+# - 清理不在 session 结束时执行，而是由进程退出时的 signal handler 处理。
 _lifespan_initialized = False
+_runtime_init_error: Optional[str] = None
+_runtime_init_lock: Optional[asyncio.Lock] = None
+_runtime_init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-@asynccontextmanager
-async def app_lifespan(app):
-    """FastMCP lifespan：初始化 RuntimeController、SqlExecutionManager、AsyncTracker
-    
-    初始化仅在首次 session 时执行一次。
-    清理不在 session 结束时执行，而是由进程退出时的 signal handler 处理。
+def _get_runtime_init_lock() -> asyncio.Lock:
+    """返回绑定到当前事件循环的初始化锁（事件循环变化时重建，便于测试）"""
+    global _runtime_init_lock, _runtime_init_lock_loop
+    loop = asyncio.get_running_loop()
+    if _runtime_init_lock is None or _runtime_init_lock_loop is not loop:
+        _runtime_init_lock = asyncio.Lock()
+        _runtime_init_lock_loop = loop
+    return _runtime_init_lock
+
+
+async def _ensure_runtime_initialized() -> None:
+    """初始化 RuntimeController、SqlExecutionManager、LLM Gateway、AsyncTracker 等（幂等、串行）
+
+    初始化失败时记录错误并抛出；之后的调用会再次尝试初始化。
     """
-    global _runtime_controller, _lifespan_initialized
-    
-    if not _lifespan_initialized:
-        # ── 首次 session：执行完整初始化 ──
+    global _runtime_controller, _lifespan_initialized, _runtime_init_error
+    if _lifespan_initialized:
+        return
+    async with _get_runtime_init_lock():
+        if _lifespan_initialized:
+            return
         try:
             # 1. 解析运行时配置
             runtime_config = RuntimeConfig.from_dict(global_config)
@@ -582,19 +600,46 @@ async def app_lifespan(app):
             # 9. 标记 ready
             rc.mark_ready()
             _lifespan_initialized = True
-            logger.info("Lifespan 初始化完成，服务已就绪")
+            logger.info("运行时组件初始化完成，服务已就绪")
             
+            _runtime_init_error = None
         except Exception as e:
-            logger.error(f"Lifespan 初始化失败: {e}", exc_info=True)
+            logger.error(f"运行时组件初始化失败: {e}", exc_info=True)
+            _runtime_init_error = str(e)
             if _runtime_controller is not None:
                 _runtime_controller.mark_init_failed(str(e))
             raise
-    
+
+
+@asynccontextmanager
+async def app_lifespan(app):
+    """FastMCP lifespan（per-session）：确保运行时组件已初始化"""
+    await _ensure_runtime_initialized()
+
     yield
-    
+
     # session 结束时不做任何清理。
     # FastMCP lifespan 是 per-session 的，客户端断开不应影响服务器状态。
     # 资源清理由进程退出时的 signal handler + sys.exit(0) 处理。
+
+
+def _wrap_app_with_runtime_init(app) -> None:
+    """让 Starlette app 在启动时（而不是第一个 MCP 会话时）初始化运行时组件
+
+    初始化失败不阻止服务启动：/health/ready 返回 503，后续会话会再次尝试初始化。
+    """
+    original_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan_with_runtime_init(starlette_app):
+        try:
+            await _ensure_runtime_initialized()
+        except Exception:
+            logger.error("启动时初始化运行时组件失败，/health/ready 将返回 503，后续会话会重试初始化")
+        async with original_lifespan(starlette_app) as state:
+            yield state
+
+    app.router.lifespan_context = lifespan_with_runtime_init
 
 
 mcp = FastMCP("xiyan", lifespan=app_lifespan, **mcp_config)
@@ -1904,6 +1949,8 @@ def _add_health_routes(mcp_app):
     
     async def health_ready(request):
         rc = _runtime_controller
+        if _runtime_init_error is not None and not _lifespan_initialized:
+            return PlainTextResponse("init failed", status_code=503)
         if rc is None:
             return PlainTextResponse("initializing", status_code=503)
         if rc.is_ready:
@@ -1970,6 +2017,9 @@ def main():
 
         # 添加健康检查路由（直接插入 router，不影响 SDK lifespan）
         _add_health_routes(app)
+
+        # 服务启动时即初始化运行时组件（不等第一个 MCP 会话）
+        _wrap_app_with_runtime_init(app)
 
         # 添加 TrustedHostMiddleware（Host 白名单）
         allowed_hosts = _get_allowed_hosts()
