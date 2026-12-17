@@ -5,8 +5,13 @@ import threading
 from typing import Dict, List, Optional
 import logging
 import sqlparse
-from sqlparse.sql import Statement, IdentifierList, Identifier
-from sqlparse.tokens import Keyword, DML
+from llama_index.core import SQLDatabase
+from sqlalchemy import MetaData, Table, select, text
+from sqlalchemy.engine import Engine
+
+from .db_mschema import MSchema
+from ..runtime import DEFAULT_MAX_RESULT_ROWS
+from .db_util import examples_to_str, preprocess_sql_query
 
 logger = logging.getLogger("xiyan_mcp_server.db_source")
 
@@ -67,14 +72,6 @@ def _run_query_with_timeout(engine, sql_query: str, timeout: int = SQL_EXECUTE_T
             f"SQL 执行超时 ({timeout}s)，线程仍占用池槽位: {sql_query[:200]}"
         )
         raise TimeoutError(f"SQL 执行超时 ({timeout}s)")
-
-from llama_index.core import SQLDatabase
-from sqlalchemy import MetaData, Table, select, text
-from sqlalchemy.engine import Engine
-
-from .db_mschema import MSchema
-from ..runtime import DEFAULT_MAX_RESULT_ROWS
-from .db_util import examples_to_str, preprocess_sql_query
 
 # SQL 安全校验跳过开关的告警状态（每个进程最多告警一次）
 _skip_validation_warned = False

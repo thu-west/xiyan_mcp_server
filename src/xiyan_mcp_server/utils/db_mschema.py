@@ -1,8 +1,8 @@
 import logging
 import random
-from .file_util import read_json_file, write_json_to_file, save_raw_text
+from .file_util import read_json_file, write_json_to_file
 from .db_util import examples_to_str
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,7 @@ class MSchema:
             ## 打上主键标识
             is_primary_key = field_info.get('primary_key', False)
             if is_primary_key:
-                field_line += f", Primary Key"
+                field_line += ", Primary Key"
 
             # 如果有示例，添加上
             if len(field_info.get('examples', [])) > 0 and example_num > 0:
@@ -177,7 +177,6 @@ class MSchema:
                     )
                     break
 
-                cur_table_type = table_info.get('type', 'table')
                 column_names = list(table_info['fields'].keys())
                 if selected_columns is not None:
                     cur_selected_columns = [
@@ -195,7 +194,7 @@ class MSchema:
             random.shuffle(output)
 
         output.insert(0, f"【DB_ID】 {self.db_id}")
-        output.insert(1, f"【Schema】")
+        output.insert(1, "【Schema】")
 
         # 添加外键信息，选择table_type为view时不展示外键
         if self.foreign_keys:

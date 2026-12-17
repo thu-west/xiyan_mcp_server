@@ -15,7 +15,7 @@
 import json
 import logging
 import re
-from typing import List, Dict, Optional
+from typing import Dict, Optional
 
 from openai import OpenAI
 
