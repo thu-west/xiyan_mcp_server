@@ -759,9 +759,12 @@ def _read_table_resource_sync(table_name: str) -> str:
         # 白名单验证后，使用参数化查询构建
         # 注意：由于 SQLAlchemy 的 text() 不支持表名参数化，我们依赖白名单验证
         # 白名单验证已经确保表名是安全的
-        from sqlalchemy import Table, select
-        table = Table(table_name, db_source.metadata_obj, autoload_with=db_engine)
-        query = select(table).limit(MAX_ROWS)
+        # 不做表反射（GreptimeDBSource 没有 metadata_obj，反射也会多一次查库）：
+        # 用轻量 TableClause 构造 SELECT *，“schema.表名”形式拆成 schema 与表名，由方言负责加引号
+        from sqlalchemy import literal_column, select, table as table_clause
+        schema_name, _, bare_name = table_name.rpartition(".")
+        table = table_clause(bare_name, schema=schema_name or None)
+        query = select(literal_column("*")).select_from(table).limit(MAX_ROWS)
         # 直接 str(query) 会把 LIMIT 渲染成绑定参数占位符，按字面量编译成可执行 SQL
         query_sql = str(query.compile(dialect=db_engine.dialect, compile_kwargs={"literal_binds": True}))
 

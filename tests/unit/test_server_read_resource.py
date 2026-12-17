@@ -114,3 +114,44 @@ async def test_schema_resource_renders_off_event_loop_thread(monkeypatch):
 
     assert await server.read_resource() == "SCHEMA"
     assert render_threads and render_threads[0] != threading.get_ident()
+
+
+async def test_table_resource_works_without_metadata_obj(sqlite_engine, monkeypatch):
+    """GreptimeDBSource 没有 metadata_obj，读表资源不能依赖表反射"""
+
+    class _NoMetadataSource(_StubDbSource):
+        def __getattribute__(self, name):
+            if name == "metadata_obj":
+                raise AttributeError("metadata_obj")
+            return super().__getattribute__(name)
+
+    stub = _NoMetadataSource(sqlite_engine, ["items"])
+    monkeypatch.setattr(server, "get_db_engine", lambda: sqlite_engine)
+    monkeypatch.setattr(server, "get_db_source", lambda: stub)
+    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
+    output = await server.read_table_resource("items")
+    assert output.splitlines()[0] == "id,name"
+    assert len(output.splitlines()) == 1001
+
+
+async def test_table_resource_qualified_name_renders_schema(monkeypatch):
+    """“schema.表名”形式的白名单表名拆成 schema 与表名，生成 schema.table 的 FROM 子句"""
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite://")
+    executed = {}
+
+    class _Source:
+        mschema = SimpleNamespace(tables={"cockroach_metrics.sql_ddl_count_total": {}})
+
+        def fetch_with_column_name(self, sql_query):
+            executed["sql"] = sql_query
+            return [(1, 2.0)], ["greptime_timestamp", "greptime_value"]
+
+    monkeypatch.setattr(server, "get_db_engine", lambda: engine)
+    monkeypatch.setattr(server, "get_db_source", lambda: _Source())
+    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
+    output = await server.read_table_resource("cockroach_metrics.sql_ddl_count_total")
+    assert "FROM cockroach_metrics.sql_ddl_count_total" in executed["sql"]
+    assert "LIMIT 1000" in executed["sql"]
+    assert output.splitlines() == ["greptime_timestamp,greptime_value", "1,2.0"]
