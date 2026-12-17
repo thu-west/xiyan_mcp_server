@@ -8,12 +8,11 @@ import time
 from datetime import datetime
 from typing import Optional
 
-from . import config, prompts, schema_env, state
+from . import config, prompts, schema_env
 from .database_env import DataBaseEnv
 from .runtime import Deadline
 from .utils.file_util import extract_sql_from_qwen
 from .utils.llm_gateway import get_llm_gateway
-from .utils.llm_util import call_openai_sdk_async
 from .utils.query_tracker import classify_error, extract_tables_from_sql
 
 logger = logging.getLogger("xiyan_mcp_server")
@@ -79,6 +78,21 @@ def _inject_limit(sql: str) -> tuple:
     return f"{sql_stripped} LIMIT {limit_val}", True
 
 
+def _require_llm_gateway():
+    """返回 LLM Gateway；运行时组件在服务启动 / 会话建立时完成初始化，未初始化时直接报错"""
+    gateway = get_llm_gateway()
+    if gateway is None:
+        raise RuntimeError("LLM Gateway 未初始化")
+    return gateway
+
+
+def _llm_deadline(deadline: Optional[Deadline]) -> Deadline:
+    """工具入口总会传入 deadline；直接调用（如测试）未传时按 get_data 的默认时限兜底"""
+    if deadline is not None:
+        return deadline
+    return Deadline.after(config.STARTUP_RUNTIME_CONFIG.get_data_deadline_seconds)
+
+
 async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optional[Deadline] = None) -> dict:
     """
     Transfers the input natural language question to sql query (known as Text-to-sql) and executes it on the database.
@@ -114,14 +128,6 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         {"role": "system", "content": prompt},
         {"role": "user", "content": prompts.build_sql_gen_user_prompt(query)},
     ]
-    param = {
-        "model": config.model_config["name"],
-        "messages": messages,
-        "key": config.model_config["key"],
-        "url": config.model_config["url"],
-        "api_version": config.model_config.get("api_version"),
-    }
-
     # --- 追踪数据 ---
     tracking = {
         "initial_sql": "",
@@ -148,22 +154,16 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
     try:
         t_llm_queue = time.time()
         # 使用 LLM Gateway（支持分组限流 + deadline）
-        gateway = get_llm_gateway()
-        if gateway is not None and deadline is not None:
-            t_llm_start = time.time()
-            response = await gateway.chat_completion(
-                base_url=config.model_config["url"],
-                api_key=config.model_config["key"],
-                model=config.model_config["name"],
-                messages=messages,
-                deadline=deadline,
-                api_version=config.model_config.get("api_version"),
-            )
-        else:
-            # 兼容路径：无 Gateway 时保留旧逻辑
-            async with state.llm_semaphore:
-                t_llm_start = time.time()
-                response = await call_openai_sdk_async(**param)
+        gateway = _require_llm_gateway()
+        t_llm_start = time.time()
+        response = await gateway.chat_completion(
+            base_url=config.model_config["url"],
+            api_key=config.model_config["key"],
+            model=config.model_config["name"],
+            messages=messages,
+            deadline=_llm_deadline(deadline),
+            api_version=config.model_config.get("api_version"),
+        )
         llm_latency_ms = (time.time() - t_llm_start) * 1000
         llm_queue_ms = (t_llm_start - t_llm_queue) * 1000
         content = response.choices[0].message.content
@@ -354,29 +354,16 @@ async def sql_fix(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
-    param = {
-        "model": config.model_config["name"],
-        "messages": messages,
-        "key": config.model_config["key"],
-        "url": config.model_config["url"],
-        "api_version": config.model_config.get("api_version"),
-    }
-
     # 使用 LLM Gateway（支持分组限流 + deadline）
-    gateway = get_llm_gateway()
-    if gateway is not None and deadline is not None:
-        response = await gateway.chat_completion(
-            base_url=config.model_config["url"],
-            api_key=config.model_config["key"],
-            model=config.model_config["name"],
-            messages=messages,
-            deadline=deadline,
-            api_version=config.model_config.get("api_version"),
-        )
-    else:
-        # 兼容路径
-        async with state.llm_semaphore:
-            response = await call_openai_sdk_async(**param)
+    gateway = _require_llm_gateway()
+    response = await gateway.chat_completion(
+        base_url=config.model_config["url"],
+        api_key=config.model_config["key"],
+        model=config.model_config["name"],
+        messages=messages,
+        deadline=_llm_deadline(deadline),
+        api_version=config.model_config.get("api_version"),
+    )
     content = response.choices[0].message.content
     sql_query = extract_sql_from_qwen(content)
 

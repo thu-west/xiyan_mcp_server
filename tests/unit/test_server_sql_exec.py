@@ -35,14 +35,13 @@ def db_env():
 
 @pytest.fixture(autouse=True)
 def mock_llm():
-    """mock 掉 LLM 网关与同步 LLM 调用，避免联网"""
+    """mock 掉 LLM 网关，避免联网"""
+    gateway = MagicMock()
+    gateway.chat_completion = AsyncMock(return_value=_llm_response())
     with patch(
-        "xiyan_mcp_server.sql_pipeline.get_llm_gateway", return_value=None
-    ), patch(
-        "xiyan_mcp_server.sql_pipeline.call_openai_sdk_async",
-        new=AsyncMock(return_value=_llm_response()),
-    ) as mock_call:
-        yield mock_call
+        "xiyan_mcp_server.sql_pipeline.get_llm_gateway", return_value=gateway
+    ):
+        yield gateway.chat_completion
 
 
 class TestSqlExecutionPath:

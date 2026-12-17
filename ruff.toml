@@ -3,7 +3,3 @@ line-length = 120
 
 [lint]
 select = ["E4", "E7", "E9", "F"]
-
-[lint.per-file-ignores]
-# src/ 的存量问题在 server.py 重构时一并处理；本轮 CI 对 src/ 只拦严重问题（见 ci.yml）
-"src/**" = ["E4", "E7", "F401", "F541", "F811", "F841"]

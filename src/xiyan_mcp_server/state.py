@@ -5,7 +5,6 @@
 运行时控制器等属性会在初始化时被重新赋值，测试也在 ``state`` 上打补丁。
 """
 
-import asyncio
 import logging
 import sys
 import threading
@@ -16,7 +15,6 @@ from .runtime import RuntimeController
 from .utils.db_source import HITLSQLDatabase
 from .utils.db_util import init_db_conn
 from .utils.hdfs_async import AsyncHDFSUploader
-from .utils.hdfs_util import HDFSUploader
 
 logger = logging.getLogger("xiyan_mcp_server")
 
@@ -30,19 +28,15 @@ def create_db_source(db_engine, dialect: str, db_name: str = '', system_prefix: 
         return HITLSQLDatabase(db_engine)
 
 
-# ── 主 LLM 并发限流 ──
-# 同步 OpenAI 客户端调 vLLM 时阻塞线程，包到 run_in_executor 后用 Semaphore
-# 限制同时进行的 LLM 请求数（=同时打到 vLLM 的 query 数）。
-# 默认 2：既能拆掉"两个 batch 排队"的瓶颈，又不压爆 vLLM KV cache；
-# 如需更高吞吐，可按 vLLM 显存余量上调。
-llm_semaphore = asyncio.Semaphore(2)
-
 # 优雅关闭机制（由 RuntimeController 统一管理，保留兼容标志）
 _shutting_down = False
 _shutdown_lock = threading.Lock()
 
 # 全局 RuntimeController（在 lifespan 中初始化）
 runtime_controller: Optional[RuntimeController] = None
+
+# 运行时组件尚未初始化时，工具返回的提示
+NOT_READY_TEXT = "服务尚未就绪，请稍后重试"
 
 # 全局 Async HDFS 上传器（在 lifespan 中初始化）
 async_hdfs_uploader: Optional[AsyncHDFSUploader] = None
@@ -176,26 +170,6 @@ def get_embedding_service():
                     logger.error(f"Embedding 服务初始化失败: {e}")
                     raise
     return _embedding_service
-
-
-# 全局 HDFS 上传器单例（线程安全）
-_hdfs_uploader = None
-_hdfs_uploader_lock = threading.Lock()
-
-
-def get_hdfs_uploader():
-    """获取全局 HDFS 上传器单例（线程安全）"""
-    global _hdfs_uploader
-    if _hdfs_uploader is None:
-        with _hdfs_uploader_lock:
-            if _hdfs_uploader is None:
-                try:
-                    _hdfs_uploader = HDFSUploader(config.hdfs_config)
-                    logger.info(f"HDFS 上传器已初始化: {config.hdfs_config.get('remote_host')}")
-                except Exception as e:
-                    logger.error(f"HDFS 上传器初始化失败: {e}")
-                    raise
-    return _hdfs_uploader
 
 
 # 初始化 Schema 检索器（如果启用）

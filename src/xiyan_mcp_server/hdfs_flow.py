@@ -10,10 +10,8 @@ from . import config, schema_env, sql_pipeline, state
 from . import tracking as tracking_mod
 from .database_env import DataBaseEnv
 from .runtime import Deadline, DeadlineExceeded, ErrorCode, ServiceError, error_response
-from .utils.hdfs_util import HDFSUploader, convert_to_parquet_and_upload
+from .utils.hdfs_util import HDFSUploader
 from .utils.llm_gateway import get_llm_gateway
-from .utils.llm_util import call_openai_sdk_async
-from .utils.query_tracker import count_available_tables, extract_relevant_schema, get_query_tracker
 from .utils.tracker_async import get_async_tracker
 
 logger = logging.getLogger("xiyan_mcp_server")
@@ -77,27 +75,19 @@ async def extract_hdfs_path_from_query(query: str, deadline: Optional[Deadline] 
         messages = [
             {"role": "user", "content": prompt},
         ]
-        param = {
-            "model": config.model_config["name"],
-            "messages": messages,
-            "key": config.model_config["key"],
-            "url": config.model_config["url"],
-        }
-        # 使用 LLM Gateway（如果可用）
+        # 使用 LLM Gateway（运行时初始化后一定存在）
         gateway = get_llm_gateway()
+        if gateway is None:
+            raise RuntimeError("LLM Gateway 未初始化")
         if deadline is None:
             deadline = Deadline.after(30)  # 默认 30秒超时
-        if gateway is not None:
-            response = await gateway.chat_completion(
-                base_url=config.model_config["url"],
-                api_key=config.model_config["key"],
-                model=config.model_config["name"],
-                messages=messages,
-                deadline=deadline,
-            )
-        else:
-            async with state.llm_semaphore:
-                response = await call_openai_sdk_async(**param)
+        response = await gateway.chat_completion(
+            base_url=config.model_config["url"],
+            api_key=config.model_config["key"],
+            model=config.model_config["name"],
+            messages=messages,
+            deadline=deadline,
+        )
         raw = response.choices[0].message.content
         logger.info(f"HDFS路径提取 LLM 原始响应: {repr(raw)}")
 
@@ -154,29 +144,29 @@ async def run_hdfs_upload(query: str, session_id: str = "", hdfs_path: str = "",
 
     # ── 准入控制 + 统一 deadline（HDFS 默认 300s）──
     rc = state.runtime_controller
-    if rc is not None:
-        try:
-            await rc.admission.acquire()
-        except ServiceError as e:
-            return [TextContent(type="text", text=str(e))]
+    if rc is None:
+        # 运行时组件在服务启动 / 会话建立时完成初始化，正常不会走到这里
+        return [TextContent(type="text", text=state.NOT_READY_TEXT)]
 
-        try:
-            deadline = Deadline.after(rc.config.hdfs_deadline_seconds)
-            result = await deadline.wait_or_timeout(
-                _hdfs_upload_impl(query, session_id, hdfs_path, run_tag, deadline=deadline)
-            )
-            return result
-        except DeadlineExceeded:
-            rc.record_deadline_exceeded()
-            return [TextContent(type="text", text=error_response(ErrorCode.DEADLINE_EXCEEDED))]
-        except Exception as e:
-            logger.error(f"HDFS 未预期异常: {e}", exc_info=True)
-            return [TextContent(type="text", text=f"内部错误: {str(e)}")]
-        finally:
-            rc.admission.release()
-    else:
-        # 兼容路径：无 RuntimeController
-        return await _hdfs_upload_impl(query, session_id, hdfs_path, run_tag)
+    try:
+        await rc.admission.acquire()
+    except ServiceError as e:
+        return [TextContent(type="text", text=str(e))]
+
+    try:
+        deadline = Deadline.after(rc.config.hdfs_deadline_seconds)
+        result = await deadline.wait_or_timeout(
+            _hdfs_upload_impl(query, session_id, hdfs_path, run_tag, deadline=deadline)
+        )
+        return result
+    except DeadlineExceeded:
+        rc.record_deadline_exceeded()
+        return [TextContent(type="text", text=error_response(ErrorCode.DEADLINE_EXCEEDED))]
+    except Exception as e:
+        logger.error(f"HDFS 未预期异常: {e}", exc_info=True)
+        return [TextContent(type="text", text=f"内部错误: {str(e)}")]
+    finally:
+        rc.admission.release()
 
 
 async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag: Optional[str], deadline: Optional[Deadline] = None) -> list[TextContent]:
@@ -279,17 +269,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
         tracking = res.pop("_tracking", {})
         if tracking:
             try:
-                retries_data = tracking.get("retries", [])
-                if retries_data:
-                    exec_success = retries_data[-1].get("success", False)
-                else:
-                    exec_success = tracking.get("exec_error") is None
-                rows = res.get("truncated_results", [])
-                result_rows = len(rows) if isinstance(rows, list) else 0
-                full_schema = tracking.get("schema_used", "")
-                tables_used = tracking.get("tables_used", [])
-                
-                # 使用 Async Tracker（如果可用）
+                # 运行时初始化后异步 tracker 一定存在；为空说明未初始化，跳过记录
                 async_tracker = get_async_tracker()
                 if async_tracker is not None:
                     async_tracker.record(tracking_mod.build_query_record(
@@ -302,39 +282,6 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                         run_tag=run_tag,
                         hdfs_path=hdfs_path,
                     ))
-                else:
-                    # 兼容路径：旧 Tracker
-                    tracker = get_query_tracker()
-                    tracker.record_query(
-                        nl_query=query,
-                        tool="query_and_upload_to_hdfs",
-                        database=config.global_db_config.get("database", ""),
-                        dialect=config.dialect,
-                        hdfs_path=hdfs_path,
-                        schema_filtered=schema_env.schema_filter_enabled,
-                        initial_sql=tracking.get("initial_sql", ""),
-                        exec_success=exec_success,
-                        exec_error=tracking.get("exec_error"),
-                        error_type=tracking.get("error_type"),
-                        result_rows=result_rows,
-                        result_preview=None,
-                        retry_count=len(retries_data),
-                        retries=retries_data,
-                        total_latency_ms=tracking.get("total_latency_ms", 0),
-                        tables_used=tables_used,
-                        fields=res.get("fields", []),
-                        available_table_count=count_available_tables(full_schema),
-                        relevant_schema=extract_relevant_schema(full_schema, tables_used),
-                        filtered_table_names=filtered_table_names,
-                        stage2_enabled=retrieval_meta.get("stage2_enabled"),
-                        stage1_top_n=retrieval_meta.get("stage1_top_n"),
-                        stage2_top_m=retrieval_meta.get("stage2_top_m"),
-                        stage1_tables=retrieval_meta.get("stage1_tables"),
-                        stage2_tables=retrieval_meta.get("stage2_tables"),
-                        stage2_model=retrieval_meta.get("stage2_model"),
-                        run_tag=run_tag,
-                        limit_injected=tracking.get("limit_injected"),
-                    )
             except Exception as e:
                 logger.error(f"追踪记录写入失败(hdfs): {e}", exc_info=True)
 
@@ -343,24 +290,17 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
             logger.error(f"SQL 执行失败: {res['error']}")
             return [TextContent(type="text", text=f"SQL 执行失败: {res['error']}")]
 
-        # 转换为 Parquet 并上传到 HDFS
-        if state.async_hdfs_uploader is not None and deadline is not None:
-            # 使用异步 HDFS 上传器
-            hdfs_result_path = await state.async_hdfs_uploader.convert_and_upload_async(
-                res,
-                deadline=deadline,
-                request_id=session_id or None,
-                hdfs_path=hdfs_path or None,
-            )
-        else:
-            # 兼容路径：旧同步上传器
-            uploader = state.get_hdfs_uploader()
-            hdfs_result_path = convert_to_parquet_and_upload(
-                res,
-                uploader,
-                session_id=session_id if session_id else None,
-                hdfs_path=hdfs_path if hdfs_path else None
-            )
+        # 转换为 Parquet 并上传到 HDFS（HDFS 启用时异步上传器在运行时初始化中创建）
+        if state.async_hdfs_uploader is None:
+            raise RuntimeError("异步 HDFS 上传器未初始化")
+        if deadline is None:
+            deadline = Deadline.after(config.STARTUP_RUNTIME_CONFIG.hdfs_deadline_seconds)
+        hdfs_result_path = await state.async_hdfs_uploader.convert_and_upload_async(
+            res,
+            deadline=deadline,
+            request_id=session_id or None,
+            hdfs_path=hdfs_path or None,
+        )
 
         logger.info(f"数据已上传到 HDFS: {hdfs_result_path}")
 

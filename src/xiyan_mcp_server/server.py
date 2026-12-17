@@ -153,14 +153,14 @@ def main():
         import anyio
 
         async def _serve():
-            config = uvicorn.Config(
+            uvicorn_config = uvicorn.Config(
                 app,
                 host=args.host,
                 port=args.port,
                 log_level="info",
                 timeout_graceful_shutdown=40,
             )
-            server = uvicorn.Server(config)
+            server = uvicorn.Server(uvicorn_config)
             await server.serve()
 
         anyio.run(_serve)

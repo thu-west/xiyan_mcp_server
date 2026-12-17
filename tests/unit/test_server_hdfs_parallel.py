@@ -18,7 +18,6 @@ def hdfs_env(monkeypatch):
     monkeypatch.setattr(schema_env, "schema_filter_enabled", True)
     monkeypatch.setattr(config, "global_db_config", {"database": "public"})
     monkeypatch.setattr(config, "global_system_prefix", "cockroach")
-    monkeypatch.setattr(state, "async_hdfs_uploader", None)
 
     db_source = MagicMock()
     db_source.dialect = "greptimedb"
@@ -27,12 +26,9 @@ def hdfs_env(monkeypatch):
     db_source.mschema.to_mschema.return_value = "FULL SCHEMA"
     monkeypatch.setattr(state, "get_db_source", lambda: db_source)
 
-    monkeypatch.setattr(state, "get_hdfs_uploader", lambda: MagicMock())
-    monkeypatch.setattr(
-        hdfs_flow,
-        "convert_to_parquet_and_upload",
-        lambda *args, **kwargs: "/fake/result.parquet",
-    )
+    uploader = MagicMock()
+    uploader.convert_and_upload_async = AsyncMock(return_value="/fake/result.parquet")
+    monkeypatch.setattr(state, "async_hdfs_uploader", uploader)
 
     sql_calls = []
 

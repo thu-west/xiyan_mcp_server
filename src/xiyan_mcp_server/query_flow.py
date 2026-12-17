@@ -9,7 +9,6 @@ from . import config, schema_env, sql_pipeline, state
 from . import tracking as tracking_mod
 from .database_env import DataBaseEnv
 from .runtime import Deadline, DeadlineExceeded, ErrorCode, ServiceError, error_response
-from .utils.query_tracker import count_available_tables, extract_relevant_schema, get_query_tracker
 from .utils.tracker_async import get_async_tracker
 
 logger = logging.getLogger("xiyan_mcp_server")
@@ -93,26 +92,7 @@ async def call_xiyan(
     tracking = res.pop("_tracking", {})
     if tracking:
         try:
-            retries_data = tracking.get("retries", [])
-            # 根据修复历史判断最终成功/失败
-            if retries_data:
-                exec_success = retries_data[-1].get("success", False)
-            else:
-                exec_success = tracking.get("exec_error") is None
-            # result_preview 只取真正的列表数据
-            rows = res.get("truncated_results", [])
-            if isinstance(rows, list):
-                result_rows = len(rows)
-                result_preview = rows[:3] if rows else None
-            else:
-                result_rows = 0
-                result_preview = None
-            # Schema 过滤的表名列表（传给 LLM 的候选表）
-            filtered_tables = filtered_table_names
-            tables_used = tracking.get("tables_used", [])
-            full_schema = tracking.get("schema_used", "")
-            
-            # 使用 Async Tracker（如果可用）
+            # 运行时初始化后异步 tracker 一定存在；为空说明未初始化，跳过记录
             async_tracker = get_async_tracker()
             if async_tracker is not None:
                 async_tracker.record(tracking_mod.build_query_record(
@@ -120,46 +100,13 @@ async def call_xiyan(
                     query=query,
                     tracking=tracking,
                     res=res,
-                    filtered_table_names=filtered_tables,
+                    filtered_table_names=filtered_table_names,
                     retrieval_meta=retrieval_meta,
                     run_tag=run_tag,
                     format_type=format_type,
                     include_result_preview=True,
                     include_stage2_details=True,
                 ))
-            else:
-                # 兼容路径：旧 Tracker
-                tracker = get_query_tracker()
-                tracker.record_query(
-                    nl_query=query,
-                    tool="get_data",
-                    database=config.global_db_config.get("database", ""),
-                    dialect=config.dialect,
-                    format_type=format_type,
-                    schema_filtered=schema_env.schema_filter_enabled,
-                    initial_sql=tracking.get("initial_sql", ""),
-                    exec_success=exec_success,
-                    exec_error=tracking.get("exec_error"),
-                    error_type=tracking.get("error_type"),
-                    result_rows=result_rows,
-                    result_preview=result_preview,
-                    retry_count=len(retries_data),
-                    retries=retries_data,
-                    total_latency_ms=tracking.get("total_latency_ms", 0),
-                    tables_used=tables_used,
-                    fields=res.get("fields", []),
-                    available_table_count=count_available_tables(full_schema),
-                    relevant_schema=extract_relevant_schema(full_schema, tables_used),
-                    filtered_table_names=filtered_tables,
-                    stage2_enabled=retrieval_meta.get("stage2_enabled"),
-                    stage1_top_n=retrieval_meta.get("stage1_top_n"),
-                    stage2_top_m=retrieval_meta.get("stage2_top_m"),
-                    stage1_tables=retrieval_meta.get("stage1_tables"),
-                    stage2_tables=retrieval_meta.get("stage2_tables"),
-                    stage2_model=retrieval_meta.get("stage2_model"),
-                    run_tag=run_tag,
-                    limit_injected=tracking.get("limit_injected"),
-                )
         except Exception as e:
             logger.error(f"追踪记录写入失败: {e}", exc_info=True)
 
@@ -186,42 +133,34 @@ async def run_get_data(
     """get_data 工具的实现：准入控制 + 统一 deadline，再调用 call_xiyan"""
     # ── 准入控制 + 统一 deadline ──
     rc = state.runtime_controller
-    if rc is not None:
-        try:
-            await rc.admission.acquire()
-        except ServiceError as e:
-            return [TextContent(type="text", text=str(e))]
+    if rc is None:
+        # 运行时组件在服务启动 / 会话建立时完成初始化，正常不会走到这里
+        return [TextContent(type="text", text=state.NOT_READY_TEXT)]
 
-        try:
-            deadline = Deadline.after(rc.config.get_data_deadline_seconds)
-            res = await deadline.wait_or_timeout(
-                call_xiyan(
-                    query,
-                    format_type=format,
-                    stage2_enabled=stage2_enabled,
-                    stage1_n=stage1_n,
-                    stage2_m=stage2_m,
-                    run_tag=run_tag,
-                    deadline=deadline,
-                )
+    try:
+        await rc.admission.acquire()
+    except ServiceError as e:
+        return [TextContent(type="text", text=str(e))]
+
+    try:
+        deadline = Deadline.after(rc.config.get_data_deadline_seconds)
+        res = await deadline.wait_or_timeout(
+            call_xiyan(
+                query,
+                format_type=format,
+                stage2_enabled=stage2_enabled,
+                stage1_n=stage1_n,
+                stage2_m=stage2_m,
+                run_tag=run_tag,
+                deadline=deadline,
             )
-            return [TextContent(type="text", text=res)]
-        except DeadlineExceeded:
-            rc.record_deadline_exceeded()
-            return [TextContent(type="text", text=error_response(ErrorCode.DEADLINE_EXCEEDED))]
-        except Exception as e:
-            logger.error(f"get_data 未预期异常: {e}", exc_info=True)
-            return [TextContent(type="text", text=f"内部错误: {str(e)}")]
-        finally:
-            rc.admission.release()
-    else:
-        # 兼容路径：无 RuntimeController 时直接调用
-        res = await call_xiyan(
-            query,
-            format_type=format,
-            stage2_enabled=stage2_enabled,
-            stage1_n=stage1_n,
-            stage2_m=stage2_m,
-            run_tag=run_tag,
         )
         return [TextContent(type="text", text=res)]
+    except DeadlineExceeded:
+        rc.record_deadline_exceeded()
+        return [TextContent(type="text", text=error_response(ErrorCode.DEADLINE_EXCEEDED))]
+    except Exception as e:
+        logger.error(f"get_data 未预期异常: {e}", exc_info=True)
+        return [TextContent(type="text", text=f"内部错误: {str(e)}")]
+    finally:
+        rc.admission.release()

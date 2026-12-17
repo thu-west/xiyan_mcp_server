@@ -139,7 +139,7 @@ def wrap_app_with_runtime_init(app) -> None:
             await _ensure_runtime_initialized()
         except Exception:
             logger.error("启动时初始化运行时组件失败，/health/ready 将返回 503，后续会话会重试初始化")
-        async with original_lifespan(starlette_app) as state:
-            yield state
+        async with original_lifespan(starlette_app) as lifespan_state:
+            yield lifespan_state
 
     app.router.lifespan_context = lifespan_with_runtime_init
