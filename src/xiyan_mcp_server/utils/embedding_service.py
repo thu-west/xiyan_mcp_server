@@ -59,7 +59,14 @@ class EmbeddingService:
     def _init_local_model(self):
         """初始化本地模型"""
         try:
-            from sentence_transformers import SentenceTransformer
+            try:
+                from sentence_transformers import SentenceTransformer
+            except ImportError as e:
+                raise ImportError(
+                    "本地 embedding 模式缺少可选依赖 sentence-transformers，"
+                    "请先执行 pip install 'xiyan_mcp_server[local-embedding]'，"
+                    "或将 embedding.use_api 设为 true 使用 API 模式"
+                ) from e
             
             # 尝试从 ModelScope 加载
             logger.info(f"正在加载 Embedding 模型: {self.model_name}")
