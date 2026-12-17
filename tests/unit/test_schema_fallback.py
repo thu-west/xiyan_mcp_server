@@ -1,0 +1,110 @@
+"""Schema 过滤失败时的退回策略单元测试
+
+配置了 table_list 时退回“表名清单模式”的精简 M-Schema，而不是渲染完整 Schema
+（表很多时完整 Schema 会超出模型上下文窗口）；没配置时保持原有行为。
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from xiyan_mcp_server import server
+
+
+class _MSchema:
+    def __init__(self):
+        self.full_render_calls = 0
+
+    def to_mschema(self, *args, **kwargs):
+        self.full_render_calls += 1
+        return "FULL_SCHEMA"
+
+
+def _make_db_source():
+    return SimpleNamespace(
+        dialect="greptimedb",
+        mschema=_MSchema(),
+        db_name="cockroach",
+    )
+
+
+@pytest.fixture
+def db_source(monkeypatch):
+    source = _make_db_source()
+    monkeypatch.setattr(server, "get_db_source", lambda: source)
+    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
+    return source
+
+
+@pytest.fixture
+def failing_retriever(monkeypatch):
+    def _raise(db_source):
+        raise ConnectionError("embedding unavailable")
+
+    monkeypatch.setattr(server, "schema_filter_enabled", True)
+    monkeypatch.setattr(server, "get_schema_retriever", _raise)
+
+
+@pytest.fixture
+def captured_env(monkeypatch):
+    captured = {}
+
+    async def _fake_sql_gen_and_execute(env, query, deadline=None):
+        captured["mschema_str"] = env.mschema_str
+        return {"error": "stop here", "error_type": "Test"}
+
+    monkeypatch.setattr(server, "sql_gen_and_execute", _fake_sql_gen_and_execute)
+    return captured
+
+
+def test_fallback_env_uses_table_list_without_full_render(db_source, monkeypatch):
+    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", ["t_b", "t_a"])
+    env = server._make_fallback_env(db_source, "test")
+    schema = env.mschema_str
+    assert "# Table: cockroach_metrics.t_a" in schema
+    assert "# Table: cockroach_metrics.t_b" in schema
+    assert db_source.mschema.full_render_calls == 0
+
+
+def test_fallback_env_without_table_list_keeps_full_schema(db_source, monkeypatch):
+    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", None)
+    env = server._make_fallback_env(db_source, "test")
+    assert env.mschema_str == "FULL_SCHEMA"
+    assert db_source.mschema.full_render_calls == 1
+
+
+async def test_get_data_retrieval_failure_falls_back_to_table_list(
+    db_source, failing_retriever, captured_env, monkeypatch
+):
+    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", ["t_a"])
+    result = await server.call_xiyan("q")
+    assert result == "错误: stop here"
+    assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
+    assert db_source.mschema.full_render_calls == 0
+
+
+async def test_get_data_retrieval_failure_without_table_list_uses_full_schema(
+    db_source, failing_retriever, captured_env, monkeypatch
+):
+    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", None)
+    await server.call_xiyan("q")
+    assert captured_env["mschema_str"] == "FULL_SCHEMA"
+
+
+async def test_hdfs_retrieval_failure_falls_back_to_table_list(
+    db_source, failing_retriever, captured_env, monkeypatch
+):
+    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", ["t_a"])
+    await server._hdfs_upload_impl("q", "", "/data/out.parquet", None)
+    assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
+    assert db_source.mschema.full_render_calls == 0
+
+
+async def test_hdfs_filter_disabled_uses_full_table_list_like_get_data(
+    db_source, captured_env, monkeypatch
+):
+    monkeypatch.setattr(server, "schema_filter_enabled", False)
+    monkeypatch.setattr(server, "_FULL_TABLE_LIST", ["t_a"])
+    await server._hdfs_upload_impl("q", "", "/data/out.parquet", None)
+    assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
+    assert db_source.mschema.full_render_calls == 0

@@ -283,20 +283,26 @@ schema_filter_config = global_config.get("schema_filter", {})
 schema_filter_enabled = schema_filter_config.get("enabled", False)
 table_list_path = schema_filter_config.get("table_list", None)  # 可选：全量表模式用的表名清单
 
-# 加载 table_list（仅在 schema_filter 未启用时加载，与 config.yml 注释一致）
+# 加载 table_list：
+# - schema_filter 未启用时作为“全量表模式”的表名清单（_FULL_TABLE_LIST，与 config.yml 注释一致）；
+# - schema_filter 启用时仅作为检索失败的退回方案（_FALLBACK_TABLE_LIST），避免退回完整 Schema
+#   在表很多时超出模型上下文窗口。
 _FULL_TABLE_LIST = None
-if table_list_path and not schema_filter_enabled:
+_FALLBACK_TABLE_LIST = None
+if table_list_path:
     if not os.path.isabs(table_list_path):
         table_list_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), '..', '..', table_list_path
         )
     try:
         with open(table_list_path) as f:
-            _FULL_TABLE_LIST = [line.strip() for line in f if line.strip()]
-        logger.info(f"Loaded {len(_FULL_TABLE_LIST)} tables from {table_list_path}")
+            _FALLBACK_TABLE_LIST = [line.strip() for line in f if line.strip()]
+        logger.info(f"Loaded {len(_FALLBACK_TABLE_LIST)} tables from {table_list_path}")
     except Exception as e:
         logger.warning(f"Failed to load table list from {table_list_path}: {e}")
-        _FULL_TABLE_LIST = None
+        _FALLBACK_TABLE_LIST = None
+    if not schema_filter_enabled:
+        _FULL_TABLE_LIST = _FALLBACK_TABLE_LIST
 
 def _qualify_table_name(name: str) -> str:
     """为裸表名添加 schema 前缀（cockroachdb* → cockroach_logs.，已含 '.' → 原样，其它 → cockroach_metrics.）"""
@@ -324,6 +330,26 @@ def _build_table_only_mschema(table_names: list, db_name: str = "cockroach") -> 
         lines.append("[")
         lines.append("]")
     return "\n".join(lines)
+
+
+
+def _make_fallback_env(db_source, reason: str) -> DataBaseEnv:
+    """Schema 过滤不可用时的退回环境
+
+    配置了 table_list 时使用表名清单模式的精简 M-Schema（与 schema_filter.enabled=false 相同）；
+    否则沿用完整 Schema（原有行为）。
+    """
+    env = DataBaseEnv(db_source)
+    if _FALLBACK_TABLE_LIST:
+        env.mschema_str = _build_table_only_mschema(_FALLBACK_TABLE_LIST)
+        logger.warning(
+            f"{reason}；退回表名清单模式: {len(_FALLBACK_TABLE_LIST)} 张表, "
+            f"{len(env.mschema_str)} 字符"
+        )
+    else:
+        logger.warning(f"{reason}；使用完整 Schema")
+    return env
+
 
 embedding_config = global_config.get("embedding", {})
 redis_config = global_config.get("redis", {})
@@ -506,8 +532,13 @@ if schema_filter_enabled:
         get_redis_client()  # 测试连接
         logger.info("Schema 过滤已启用，Redis 连接测试成功")
     except Exception as e:
-        logger.warning(f"Schema 过滤初始化失败，将使用完整 Schema: {e}")
+        logger.warning(
+            f"Schema 过滤初始化失败，改为不过滤"
+            f"（{'表名清单模式' if _FALLBACK_TABLE_LIST else '完整 Schema'}）: {e}"
+        )
         schema_filter_enabled = False
+        # 与 schema_filter.enabled=false 保持一致：配置了 table_list 时走表名清单模式
+        _FULL_TABLE_LIST = _FALLBACK_TABLE_LIST
 
 logger.info("正在初始化 FastMCP...")
 
@@ -1353,8 +1384,7 @@ async def call_xiyan(
             env.mschema_str = sub_schema  # 覆盖为精简 Schema
 
         except Exception as e:
-            logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
-            env = DataBaseEnv(db_source)
+            env = _make_fallback_env(db_source, f"Schema 过滤失败: {e}")
     else:
         env = DataBaseEnv(db_source)
         if _FULL_TABLE_LIST:
@@ -1751,7 +1781,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
         try:
             retriever = get_schema_retriever(db_source)
         except Exception as e:
-            logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+            logger.warning(f"Schema 过滤失败: {e}")
 
     if not hdfs_path and schema_filter_enabled and retriever is not None:
         # 路径提取与 Schema 检索互不依赖：并发执行（检索仍然使用原始 query）
@@ -1764,7 +1794,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                     deadline=deadline,
                 )
             except Exception as e:
-                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+                logger.warning(f"Schema 过滤失败: {e}")
                 return None
 
         extracted_path, retrieval = await asyncio.gather(
@@ -1787,7 +1817,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                     deadline=deadline,
                 )
             except Exception as e:
-                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+                logger.warning(f"Schema 过滤失败: {e}")
 
     if extracted_path:
         hdfs_path = extracted_path
@@ -1803,11 +1833,17 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
 
     try:
         # 创建数据库环境
-        env = DataBaseEnv(db_source)
-
-        # Schema 过滤（如果启用）
         if sub_schema is not None:
+            # Schema 过滤成功：使用 Sub-Schema
+            env = DataBaseEnv(db_source)
             env.mschema_str = sub_schema
+        elif schema_filter_enabled:
+            # Schema 过滤启用但不可用：与 get_data 相同的退回策略
+            env = _make_fallback_env(db_source, "Schema 过滤未产出 Sub-Schema")
+        else:
+            env = DataBaseEnv(db_source)
+            if _FULL_TABLE_LIST:
+                env.mschema_str = _build_table_only_mschema(_FULL_TABLE_LIST)
 
         # 执行 SQL 查询（使用剥离路径后的查询文本）
         res = await sql_gen_and_execute(env, sql_query, deadline=deadline)
