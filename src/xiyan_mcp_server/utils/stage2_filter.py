@@ -242,8 +242,8 @@ class Stage2Filter:
         gateway = get_llm_gateway() if deadline is not None else None
         try:
             if gateway is not None:
-                # 请求级超时取配置 timeout 与 deadline 剩余时间的较小值；
-                # 网关 create_kwargs 中 **kwargs 写在后面，这里的 timeout 会覆盖默认值
+                # 配置的 timeout 作为上限交给网关，网关在拿到分组槽位后
+                # 再与 deadline 剩余时间取较小值（排队时间计入 deadline）
                 completion = await gateway.chat_completion(
                     base_url=self.api_url,
                     api_key=self.api_key,
@@ -257,7 +257,7 @@ class Stage2Filter:
                             "enable_thinking": self.enable_thinking
                         }
                     },
-                    timeout=min(self.timeout, deadline.remaining()),
+                    timeout=self.timeout,
                 )
             else:
                 async with _STAGE2_SEM:

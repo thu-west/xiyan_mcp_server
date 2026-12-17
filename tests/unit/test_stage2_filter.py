@@ -189,9 +189,9 @@ class TestFilterModelCall:
         assert kwargs["extra_body"] == {
             "chat_template_kwargs": {"enable_thinking": False}
         }
-        # 请求级超时取配置 timeout 与 deadline 剩余时间的较小值
-        assert kwargs["timeout"] <= min(f.timeout, remaining_before)
-        assert kwargs["timeout"] > 0
+        # 配置 timeout 原样交给网关作为上限，由网关在拿到槽位后再与 deadline 剩余时间取较小值
+        assert kwargs["timeout"] == f.timeout
+        assert remaining_before > 0
         messages = kwargs["messages"]
         assert len(messages) == 1
         assert messages[0]["role"] == "user"
