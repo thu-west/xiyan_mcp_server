@@ -1677,17 +1677,6 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
 
     logger.info(f"HDFS Upload Query: {query}, hdfs_path: {hdfs_path}")
 
-    # 如果没有显式提供 hdfs_path，尝试从自然语言查询中提取
-    sql_query = query  # 默认用于 SQL 生成
-    if not hdfs_path:
-        extracted_path = await extract_hdfs_path_from_query(query, deadline=deadline)
-        if extracted_path:
-            hdfs_path = extracted_path
-            logger.info(f"从自然语言查询中提取到 HDFS 路径: {hdfs_path}")
-            # 从 query 中剥离路径描述，避免干扰 SQL 生成
-            sql_query = _strip_path_clauses(query)
-            logger.info(f"剥离路径后的查询: {sql_query[:120]}")
-
     try:
         # 获取数据库连接
         db_source = get_db_source()
@@ -1695,27 +1684,74 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
         logger.error(f"数据库连接失败: {e}")
         return [TextContent(type="text", text=f"数据库连接失败: {str(e)}")]
 
-    try:
-        # 创建数据库环境
-        env = DataBaseEnv(db_source)
+    # 如果没有显式提供 hdfs_path，尝试从自然语言查询中提取
+    sql_query = query  # 默认用于 SQL 生成
+    filtered_table_names = []
+    retrieval_meta: Dict = {}
+    sub_schema: Optional[str] = None
 
-        # Schema 过滤（如果启用）
-        filtered_table_names = []
-        retrieval_meta: Dict = {}
-        if schema_filter_enabled:
+    retriever = None
+    if schema_filter_enabled:
+        try:
+            retriever = get_schema_retriever(db_source)
+        except Exception as e:
+            logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+
+    if not hdfs_path and schema_filter_enabled and retriever is not None:
+        # 路径提取与 Schema 检索互不依赖：并发执行（检索仍然使用原始 query）
+        async def _retrieve_schema():
             try:
-                retriever = get_schema_retriever(db_source)
-                table_names, sub_schema, retrieval_meta = await retriever.retrieve_and_build(
+                return await retriever.retrieve_and_build(
                     query,
                     database=global_db_config.get("database"),
                     system_prefix=global_system_prefix,
                     deadline=deadline,
                 )
-                filtered_table_names = table_names[:]
-                logger.info(f"Schema 过滤：检索到 {len(table_names)} 个表: {table_names}")
-                env.mschema_str = sub_schema
             except Exception as e:
                 logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+                return None
+
+        extracted_path, retrieval = await asyncio.gather(
+            extract_hdfs_path_from_query(query, deadline=deadline),
+            _retrieve_schema(),
+        )
+    else:
+        # 其他组合（已给出 hdfs_path 或未启用 Schema 过滤）保持原有顺序
+        extracted_path = (
+            await extract_hdfs_path_from_query(query, deadline=deadline)
+            if not hdfs_path else ""
+        )
+        retrieval = None
+        if schema_filter_enabled and retriever is not None:
+            try:
+                retrieval = await retriever.retrieve_and_build(
+                    query,
+                    database=global_db_config.get("database"),
+                    system_prefix=global_system_prefix,
+                    deadline=deadline,
+                )
+            except Exception as e:
+                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+
+    if extracted_path:
+        hdfs_path = extracted_path
+        logger.info(f"从自然语言查询中提取到 HDFS 路径: {hdfs_path}")
+        # 从 query 中剥离路径描述，避免干扰 SQL 生成
+        sql_query = _strip_path_clauses(query)
+        logger.info(f"剥离路径后的查询: {sql_query[:120]}")
+
+    if retrieval is not None:
+        table_names, sub_schema, retrieval_meta = retrieval
+        filtered_table_names = table_names[:]
+        logger.info(f"Schema 过滤：检索到 {len(table_names)} 个表: {table_names}")
+
+    try:
+        # 创建数据库环境
+        env = DataBaseEnv(db_source)
+
+        # Schema 过滤（如果启用）
+        if sub_schema is not None:
+            env.mschema_str = sub_schema
 
         # 执行 SQL 查询（使用剥离路径后的查询文本）
         res = await sql_gen_and_execute(env, sql_query, deadline=deadline)
