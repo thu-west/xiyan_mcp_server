@@ -2,7 +2,7 @@ import asyncio
 import concurrent.futures
 import os
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 import logging
 import sqlparse
 from sqlparse.sql import Statement, IdentifierList, Identifier
@@ -75,6 +75,35 @@ from sqlalchemy.engine import Engine
 from .db_mschema import MSchema
 from .db_util import examples_to_str, preprocess_sql_query
 
+# SQL 安全校验跳过开关的告警状态（每个进程最多告警一次）
+_skip_validation_warned = False
+_skip_validation_warn_lock = threading.Lock()
+
+
+def _skip_sql_validation_enabled() -> bool:
+    """环境变量 SKIP_SQL_VALIDATION 是否开启（仅允许在测试/调试时使用）"""
+    return os.getenv("SKIP_SQL_VALIDATION", "").lower() in ("1", "true", "yes")
+
+
+def _warn_sql_validation_disabled_once() -> None:
+    """SQL 安全校验被环境变量关闭时告警一次，避免每条 SQL 都刷日志"""
+    global _skip_validation_warned
+    if _skip_validation_warned:
+        return
+    with _skip_validation_warn_lock:
+        if _skip_validation_warned:
+            return
+        _skip_validation_warned = True
+    logger.warning(
+        "SQL 安全校验已被环境变量 SKIP_SQL_VALIDATION 关闭，"
+        "仅允许在测试或调试时使用，请勿在生产环境启用"
+    )
+
+
+# 模块导入时即检测：若开关已开启，立即告警一次
+if _skip_sql_validation_enabled():
+    _warn_sql_validation_disabled_once()
+
 
 def validate_sql_query(sql_query: str, allow_multiple: bool = False) -> None:
     """
@@ -88,7 +117,8 @@ def validate_sql_query(sql_query: str, allow_multiple: bool = False) -> None:
         ValueError: 如果 SQL 不安全
     """
     # 检查是否跳过验证（仅用于测试/调试）
-    if os.getenv("SKIP_SQL_VALIDATION", "").lower() in ("1", "true", "yes"):
+    if _skip_sql_validation_enabled():
+        _warn_sql_validation_disabled_once()
         return
 
     if not sql_query or not sql_query.strip():
@@ -306,18 +336,6 @@ class HITLSQLDatabase(SQLDatabase):
             logger.error(f"SQL fetch_with_column_name error: {e}")
             return None, []
 
-    def fetch_with_error_info(self, sql_query: str) -> Tuple[List, str]:
-        info = ''
-        sql_query = preprocess_sql_query(sql_query)
-        with self._engine.begin() as connection:
-            try:
-                cursor = connection.execute(text(sql_query))
-                records = cursor.fetchall()
-            except Exception as e:
-                info = str(e)
-                records = None
-        return records, info
-
     def fetch_truncated(self, sql_query: str, max_rows: Optional[int] = None, max_str_len: int = 30) -> Dict:
         """执行查询并截断结果，支持大数据集"""
         sql_query = preprocess_sql_query(sql_query)
@@ -363,20 +381,6 @@ class HITLSQLDatabase(SQLDatabase):
             rows.append("| " + " | ".join(str(value) for value in row) + " |")
         markdown_table = "\n".join([header, separator] + rows)
         return markdown_table
-    
-
-    def execute(self, sql_query: str, timeout=5) -> Any:
-        # import concurrent.futures
-        sql_query = preprocess_sql_query(sql_query)
-
-        with self._engine.begin() as connection:
-            try:
-                cursor = connection.execute(text(sql_query))
-                return True
-            except Exception as e:
-                info = str(e)
-                print("SQL执行异常：", info)
-                return None
 
     def init_mschema(self):
         for table_name in self._usable_tables:

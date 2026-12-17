@@ -644,6 +644,8 @@ def read_resource() -> str:
 @mcp.resource(dialect_scheme + "://{table_name}")
 def read_resource(table_name) -> str:
     """Read table contents."""
+    # 单次读取的行数上限，避免整表读入内存
+    MAX_ROWS = 1000
     if is_shutting_down():
         return "服务器正在关闭，暂时不接受新请求"
     try:
@@ -664,9 +666,11 @@ def read_resource(table_name) -> str:
         # 白名单验证已经确保表名是安全的
         from sqlalchemy import Table, select
         table = Table(table_name, db_source.metadata_obj, autoload_with=db_engine)
-        query = select(table)
+        query = select(table).limit(MAX_ROWS)
+        # 直接 str(query) 会把 LIMIT 渲染成绑定参数占位符，按字面量编译成可执行 SQL
+        query_sql = str(query.compile(dialect=db_engine.dialect, compile_kwargs={"literal_binds": True}))
 
-        records, columns = db_source.fetch_with_column_name(str(query))
+        records, columns = db_source.fetch_with_column_name(query_sql)
         result = [",".join(map(str, row)) for row in records]
         return "\n".join([",".join(columns)] + result)
     except ValueError:
