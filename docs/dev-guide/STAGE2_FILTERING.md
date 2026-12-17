@@ -181,6 +181,8 @@ get_data(query="...", stage2_enabled=True, stage1_n=30, stage2_m=3)
 
 **为什么不降级**：实验目的是测「这组 (N, M) 在精筛器辅助下的准确率」。一旦失败回退到 N 张全量，记录里就分不清「答对是因为配比合理」还是「答对是因为退化成了大召回」。
 
+**服务端退回策略**：`Stage2FilterError` 会向上传递，由 `server.py` 按「Schema 过滤失败」统一退回——配置了 `schema_filter.table_list` 时使用表名清单模式的精简 M-Schema（与 `schema_filter.enabled: false` 时相同），未配置时使用完整 Schema；schema 检索失败同理。`get_data` 与 `query_and_upload_to_hdfs` 采用相同的退回策略。表很多时建议配置 `table_list`，避免完整 Schema 超出模型上下文窗口。
+
 ## 七、运行前 checklist
 
 1. 本地 qwen3-14B（或替代模型）已部署在 `stage2.api_url` 指向的 endpoint，OpenAI 兼容格式

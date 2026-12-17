@@ -37,6 +37,7 @@ schema_filter:
   knowledge_dir: "json"
   top_k: 5
   score_threshold: 0.4
+  # table_list: "path/to/table_list.txt"  # 可选：表名清单文件（每行一个表名）
 
 # Embedding 模型配置
 embedding:
@@ -210,6 +211,19 @@ if result and "result" in result:
 - **json**：JSON 格式的数据和字段信息
 - **csv**：CSV 格式的文本
 
+### query_and_upload_to_hdfs
+
+通过自然语言查询数据库，将查询结果转换为 Parquet 文件并上传到 HDFS，返回 HDFS 文件路径（需要配置 `hdfs.enabled: true`）。
+
+**参数：**
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `query` | string | 是 | 自然语言查询问题，可包含 HDFS 路径描述 |
+| `session_id` | string | 否 | 会话 ID，用于 Parquet 文件命名（提供 `hdfs_path` 时忽略） |
+| `hdfs_path` | string | 否 | 自定义 HDFS 存储路径（留空自动生成；支持 `filename`、`dir/`、`dir/filename`） |
+| `run_tag` | string | 否 | 实验运行标签，用于区分追踪日志文件名和记录字段 |
+
 ---
 
 ## 查询示例
@@ -289,6 +303,8 @@ query = "查询 CockroachDB 的 CPU 系统使用率，显示前 3 条数据"
 
 此功能在 `config.yml` 中通过 `schema_filter.enabled` 配置启用。
 
+检索失败或过滤初始化失败时：配置了 `schema_filter.table_list` 则退回表名清单模式的精简 M-Schema，否则使用完整 Schema。库里表很多时建议配置 `table_list`，避免完整 Schema 超出模型上下文窗口。
+
 ---
 
 ## 错误处理
@@ -345,7 +361,7 @@ tail -f /tmp/xiyan_server.log
 1. **全局数据库引擎单例**：避免连接池泄漏
 2. **Schema 延迟加载**：只加载必要的列信息
 3. **Redis 语义检索**：快速筛选相关表
-4. **SQL 自动修复**：失败后自动重试 3 次
+4. **SQL 自动修复**：按错误类型区分重试次数（最多 3 次，超时/权限/连接错误不重试）
 
 ---
 
