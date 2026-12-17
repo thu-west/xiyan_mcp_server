@@ -686,8 +686,14 @@ logger.info("正在注册资源和工具...")
         else "/" + global_db_config.get("database", "")
     )
 )
-def read_resource() -> str:
+async def read_resource() -> str:
     """读取数据库 Schema，支持 TTL 缓存和表数量限制"""
+    # 渲染 Schema 可能触发查库（延迟加载列信息），放到线程中执行，避免阻塞事件循环
+    return await asyncio.to_thread(_read_schema_resource_sync)
+
+
+def _read_schema_resource_sync() -> str:
+    """read_resource 的同步实现（在工作线程中执行）"""
     if is_shutting_down():
         return "服务器正在关闭，暂时不接受新请求"
 
@@ -724,9 +730,15 @@ def read_resource() -> str:
     return schema_str
 
 
-@mcp.resource(dialect_scheme + "://{table_name}")
-def read_resource(table_name) -> str:
+@mcp.resource(dialect_scheme + "://{table_name}", name="read_resource")
+async def read_table_resource(table_name: str) -> str:
     """Read table contents."""
+    # 反射表结构和查询都是同步 DB I/O，放到线程中执行，避免阻塞事件循环
+    return await asyncio.to_thread(_read_table_resource_sync, table_name)
+
+
+def _read_table_resource_sync(table_name: str) -> str:
+    """read_table_resource 的同步实现（在工作线程中执行）"""
     # 单次读取的行数上限，避免整表读入内存
     MAX_ROWS = 1000
     if is_shutting_down():
