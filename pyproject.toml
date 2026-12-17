@@ -26,10 +26,13 @@ dependencies = [
 
 # 本地 embedding 模式（embedding.use_api: false）才需要的依赖，
 # 会带入数 GB 的 torch，默认不安装：pip install '.[local-embedding]'
+# addict / datasets 是 modelscope pipeline 的隐式依赖（modelscope 1.40.3 基础依赖里没有）
 [project.optional-dependencies]
 local-embedding = [
     "sentence-transformers>=2.2.0",
     "modelscope>=1.0.0",
+    "addict>=2.0.0",
+    "datasets>=2.0.0",
 ]
 
 [[project.authors]]
