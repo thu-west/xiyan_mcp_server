@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from xiyan_mcp_server import server
+from xiyan_mcp_server import server, sql_pipeline
 from xiyan_mcp_server import schema_env, state
 
 
@@ -54,7 +54,7 @@ def captured_env(monkeypatch):
         captured["mschema_str"] = env.mschema_str
         return {"error": "stop here", "error_type": "Test"}
 
-    monkeypatch.setattr(server, "sql_gen_and_execute", _fake_sql_gen_and_execute)
+    monkeypatch.setattr(sql_pipeline, "sql_gen_and_execute", _fake_sql_gen_and_execute)
     return captured
 
 

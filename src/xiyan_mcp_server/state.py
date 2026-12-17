@@ -5,6 +5,7 @@
 运行时控制器等属性会在初始化时被重新赋值，测试也在 ``state`` 上打补丁。
 """
 
+import asyncio
 import logging
 import sys
 import threading
@@ -28,6 +29,13 @@ def create_db_source(db_engine, dialect: str, db_name: str = '', system_prefix: 
     else:
         return HITLSQLDatabase(db_engine)
 
+
+# ── 主 LLM 并发限流 ──
+# 同步 OpenAI 客户端调 vLLM 时阻塞线程，包到 run_in_executor 后用 Semaphore
+# 限制同时进行的 LLM 请求数（=同时打到 vLLM 的 query 数）。
+# 默认 2：既能拆掉"两个 batch 排队"的瓶颈，又不压爆 vLLM KV cache；
+# 如需更高吞吐，可按 vLLM 显存余量上调。
+llm_semaphore = asyncio.Semaphore(2)
 
 # 优雅关闭机制（由 RuntimeController 统一管理，保留兼容标志）
 _shutting_down = False

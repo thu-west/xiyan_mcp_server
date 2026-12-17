@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 SRC_DIR = Path(__file__).parent.parent.parent / "src" / "xiyan_mcp_server"
-SERVER_PY = SRC_DIR / "server.py"
+SERVER_PY = SRC_DIR / "sql_pipeline.py"
 
 
 def _read_server_source() -> str:

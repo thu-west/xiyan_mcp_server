@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from xiyan_mcp_server import server
+from xiyan_mcp_server import server, sql_pipeline
 from xiyan_mcp_server import schema_env, state
 from xiyan_mcp_server.runtime import (
     Deadline,
@@ -27,7 +27,7 @@ def expired_retrieval(monkeypatch):
     monkeypatch.setattr(state, "is_shutting_down", lambda: False)
     monkeypatch.setattr(schema_env, "schema_filter_enabled", True)
     monkeypatch.setattr(state, "get_schema_retriever", lambda db_source: retriever)
-    monkeypatch.setattr(server, "sql_gen_and_execute", sql_gen)
+    monkeypatch.setattr(sql_pipeline, "sql_gen_and_execute", sql_gen)
     monkeypatch.setattr(server, "extract_hdfs_path_from_query", AsyncMock(return_value=""))
     return SimpleNamespace(retriever=retriever, sql_gen=sql_gen)
 

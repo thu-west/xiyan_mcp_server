@@ -8,7 +8,7 @@ import pytest
 
 from xiyan_mcp_server.runtime import Deadline
 from xiyan_mcp_server.config import MAX_RESULT_ROWS as _MAX_RESULT_ROWS
-from xiyan_mcp_server.server import sql_gen_and_execute
+from xiyan_mcp_server.sql_pipeline import sql_gen_and_execute
 
 
 SQL = "SELECT id FROM t LIMIT 10"
@@ -37,9 +37,9 @@ def db_env():
 def mock_llm():
     """mock 掉 LLM 网关与同步 LLM 调用，避免联网"""
     with patch(
-        "xiyan_mcp_server.server.get_llm_gateway", return_value=None
+        "xiyan_mcp_server.sql_pipeline.get_llm_gateway", return_value=None
     ), patch(
-        "xiyan_mcp_server.server.call_openai_sdk_async",
+        "xiyan_mcp_server.sql_pipeline.call_openai_sdk_async",
         new=AsyncMock(return_value=_llm_response()),
     ) as mock_call:
         yield mock_call
@@ -69,7 +69,7 @@ class TestSqlExecutionPath:
     async def test_without_deadline_uses_to_thread(self, db_env):
         sentinel = (True, ([(2, "b")], ["id"]))
         with patch(
-            "xiyan_mcp_server.server.asyncio.to_thread",
+            "xiyan_mcp_server.sql_pipeline.asyncio.to_thread",
             new=AsyncMock(return_value=sentinel),
         ) as mock_to_thread:
             result = await sql_gen_and_execute(db_env, "查询测试")
@@ -135,7 +135,7 @@ class TestFixLoopDeadline:
         assert deadline.expired()
 
         with patch(
-            "xiyan_mcp_server.server.sql_fix",
+            "xiyan_mcp_server.sql_pipeline.sql_fix",
             new=AsyncMock(return_value=SQL),
         ) as mock_sql_fix:
             result = await sql_gen_and_execute(db_env, "查询测试", deadline=deadline)

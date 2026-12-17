@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import xiyan_mcp_server.server as server
-from xiyan_mcp_server import config, schema_env, state
+from xiyan_mcp_server import config, schema_env, sql_pipeline, state
 from xiyan_mcp_server.runtime import Deadline
 
 
@@ -40,7 +40,7 @@ def hdfs_env(monkeypatch):
         sql_calls.append({"env": env, "query": sql_query, "deadline": deadline})
         return {"truncated_results": [], "fields": []}
 
-    monkeypatch.setattr(server, "sql_gen_and_execute", _fake_sql_gen)
+    monkeypatch.setattr(sql_pipeline, "sql_gen_and_execute", _fake_sql_gen)
 
     retriever = MagicMock()
     monkeypatch.setattr(state, "get_schema_retriever", lambda db_source: retriever)
