@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from xiyan_mcp_server import server, sql_pipeline
+from xiyan_mcp_server import query_flow, server, sql_pipeline
 from xiyan_mcp_server import schema_env, state
 
 
@@ -78,7 +78,7 @@ async def test_get_data_retrieval_failure_falls_back_to_table_list(
     db_source, failing_retriever, captured_env, monkeypatch
 ):
     monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", ["t_a"])
-    result = await server.call_xiyan("q")
+    result = await query_flow.call_xiyan("q")
     assert result == "错误: stop here"
     assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
     assert db_source.mschema.full_render_calls == 0
@@ -88,7 +88,7 @@ async def test_get_data_retrieval_failure_without_table_list_uses_full_schema(
     db_source, failing_retriever, captured_env, monkeypatch
 ):
     monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", None)
-    await server.call_xiyan("q")
+    await query_flow.call_xiyan("q")
     assert captured_env["mschema_str"] == "FULL_SCHEMA"
 
 
