@@ -76,6 +76,7 @@ runtime:
   admission_wait_seconds: 5     # 排队等待上限（秒）
   get_data_deadline_seconds: 180  # get_data 请求超时
   hdfs_deadline_seconds: 300    # HDFS 请求超时
+  max_result_rows: 50000        # 结果最大行数（同时作用于 get_data 和 HDFS 导出）
 
 concurrency:
   llm: 2                        # LLM 每组并发上限

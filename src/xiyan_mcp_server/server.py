@@ -227,6 +227,8 @@ dialect = global_db_config.get("dialect", "mysql")
 # 默认 2：既能拆掉"两个 batch 排队"的瓶颈，又不压爆 vLLM KV cache；
 # 如需更高吞吐，可按 vLLM 显存余量上调。
 _LLM_SEM = asyncio.Semaphore(2)
+# ── 查询结果最大行数（同时作用于 get_data 与 HDFS 导出）──
+_MAX_RESULT_ROWS = RuntimeConfig.from_dict(global_config).max_result_rows
 # 规范化 dialect 作为 URL scheme（下划线不允许在 URL scheme 中）
 dialect_scheme = dialect.replace("_", "-")
 
@@ -818,6 +820,19 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         "tables_used": [],
     }
 
+    async def _fetch_sql(sql: str):
+        """执行 SQL：有 deadline 走异步管理器，否则放线程池避免阻塞事件循环"""
+        try:
+            if deadline is not None:
+                return await db_env.database.fetch_async(
+                    sql, deadline=deadline, max_rows=_MAX_RESULT_ROWS
+                )
+            return await asyncio.to_thread(
+                db_env.database.fetch, sql, max_rows=_MAX_RESULT_ROWS
+            )
+        except ValueError as e:
+            return False, str(e)
+
     try:
         t_llm_queue = time.time()
         # 使用 LLM Gateway（支持分组限流 + deadline）
@@ -861,10 +876,7 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
 
         _data: list = []
         _columns: list = []
-        try:
-            fetch_result = db_env.database.fetch(sql_query)
-        except ValueError as e:
-            fetch_result = (False, str(e))
+        fetch_result = await _fetch_sql(sql_query)
         status = fetch_result[0]
         if status:
             _data, _columns = fetch_result[1]
@@ -888,6 +900,9 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
                 prev_sql = sql_query
                 initial_sql = sql_query  # 保留原始 SQL，大部分错误类型以此为基线
                 for idx in range(max_retries):
+                    if deadline is not None and deadline.expired():
+                        logger.warning("deadline 已过期，停止 SQL 修复")
+                        break
                     # 选基线：syntax_error 用上次产物增量修，其余类型从原始 SQL 出发
                     fix_base_sql = (
                         prev_sql if base_sql == "prev" else initial_sql
@@ -904,10 +919,7 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
                         f"Fixed SQL (Attempt {idx+1}/{max_retries}, "
                         f"type={error_type}): {repaired_sql}"
                     )
-                    try:
-                        fetch_result = db_env.database.fetch(repaired_sql)
-                    except ValueError as e:
-                        fetch_result = (False, str(e))
+                    fetch_result = await _fetch_sql(repaired_sql)
                     status = fetch_result[0]
                     if status:
                         _data, _columns = fetch_result[1]
@@ -940,7 +952,7 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         if status:
             # 内存截断代替 fetch_truncated 二次 SQL 执行
             truncated = []
-            for row in _data[:50000]:
+            for row in _data[:_MAX_RESULT_ROWS]:
                 truncated.append(tuple(
                     str(v)[:30] if v is not None else "" for v in row
                 ))

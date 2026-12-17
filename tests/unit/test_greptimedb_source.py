@@ -1,10 +1,12 @@
 """greptimedb_source.py 单元测试（P0-GAP-02）"""
 
 import json
+import logging
 import pytest
-from unittest.mock import MagicMock, patch, PropertyMock
+from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 from pathlib import Path
 
+from xiyan_mcp_server.runtime import Deadline
 from xiyan_mcp_server.utils.greptimedb_source import GreptimeDBSource
 from xiyan_mcp_server.utils.db_mschema import MSchema
 
@@ -163,3 +165,66 @@ class TestMapType:
         with patch.object(GreptimeDBSource, "init_mschema"):
             src = GreptimeDBSource(mock_engine)
         assert src._map_type("UNKNOWN_TYPE") == "UNKNOWN_TYPE"
+
+
+class TestFetchMaxRows:
+    """fetch 的 max_rows 截断与 fetch_async 降级路径"""
+
+    def _make_source(self, mock_engine):
+        with patch.object(GreptimeDBSource, "init_mschema"):
+            return GreptimeDBSource(mock_engine)
+
+    def test_fetch_truncates_when_max_rows_passed(self, mock_engine, caplog):
+        src = self._make_source(mock_engine)
+        rows = [(i,) for i in range(100)]
+        with patch(
+            "xiyan_mcp_server.utils.greptimedb_source._run_query_with_timeout",
+            return_value=(["id"], rows),
+        ):
+            with caplog.at_level(logging.WARNING):
+                status, (records, columns) = src.fetch("SELECT id FROM t", max_rows=10)
+
+        assert status is True
+        assert columns == ["id"]
+        assert len(records) == 10
+        assert "查询结果超过 10 行，已截断。" in caplog.text
+
+    def test_fetch_without_max_rows_returns_all(self, mock_engine):
+        src = self._make_source(mock_engine)
+        rows = [(i,) for i in range(100)]
+        with patch(
+            "xiyan_mcp_server.utils.greptimedb_source._run_query_with_timeout",
+            return_value=(["id"], rows),
+        ):
+            status, (records, _) = src.fetch("SELECT id FROM t")
+
+        assert status is True
+        assert len(records) == 100
+
+    @pytest.mark.asyncio
+    async def test_fetch_async_fallback_uses_to_thread_with_max_rows(self, mock_engine):
+        src = self._make_source(mock_engine)
+        sentinel = (True, ([(1,)], ["id"]))
+        with patch(
+            "xiyan_mcp_server.utils.sql_executor.get_sql_manager", return_value=None
+        ), patch(
+            "asyncio.to_thread", new=AsyncMock(return_value=sentinel)
+        ) as mock_to_thread:
+            result = await src.fetch_async(
+                "SELECT 1", deadline=Deadline.after(10), max_rows=321
+            )
+
+        assert result == sentinel
+        mock_to_thread.assert_awaited_once()
+        args = mock_to_thread.await_args.args
+        assert args[0] == src.fetch
+        assert args[1] == "SELECT 1;"
+        assert args[2] == 321
+
+    @pytest.mark.asyncio
+    async def test_fetch_async_validation_error_not_swallowed(self, mock_engine):
+        src = self._make_source(mock_engine)
+        with pytest.raises(ValueError):
+            await src.fetch_async(
+                "DROP TABLE t", deadline=Deadline.after(10), max_rows=321
+            )

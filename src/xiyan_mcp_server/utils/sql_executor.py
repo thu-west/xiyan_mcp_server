@@ -81,12 +81,17 @@ class SqlExecutionManager:
             "max_concurrency": self._sql_concurrency,
         }
 
-    def _execute_sync(self, engine, sql: str, query_timeout: float) -> QueryResult:
+    def _execute_sync(
+        self, engine, sql: str, query_timeout: float, max_rows: int = 10000
+    ) -> QueryResult:
         """在工作线程中同步执行 SQL（供线程池 submit 使用）
 
         尝试在超时时取消底层查询：
         - psycopg2: connection.cancel()
         - 无法确认连接状态时关闭/废弃连接
+
+        结果用 fetchmany 分批读取，最多读 max_rows + 1 行：
+        多读到 1 行即判定被截断，丢弃该行并打 warning 日志。
         """
         conn = None
         raw_conn = None
@@ -109,7 +114,12 @@ class SqlExecutionManager:
 
             cursor = conn.execute(executable)
             columns = list(cursor.keys())
-            records = [tuple(row) for row in cursor.fetchall()]
+            records, truncated = self._fetch_rows(cursor, max_rows)
+            if truncated:
+                logger.warning(
+                    f"查询结果超过 {max_rows} 行，已截断。"
+                    f"建议使用 LIMIT 或 WHERE 子句减少数据量。"
+                )
             return QueryResult(columns=columns, records=records, row_count=len(records))
 
         except Exception as e:
@@ -123,6 +133,28 @@ class SqlExecutionManager:
                     conn.close()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _fetch_rows(cursor, max_rows: int) -> Tuple[List[tuple], bool]:
+        """用 fetchmany 分批读取游标，最多读取 max_rows + 1 行
+
+        Returns:
+            (records, truncated): records 长度不超过 max_rows；
+            truncated 为 True 表示实际结果超过 max_rows。
+        """
+        batch = min(max_rows, 1000)
+        records: List[tuple] = []
+        while len(records) <= max_rows:
+            rows = cursor.fetchmany(min(batch, max_rows + 1 - len(records)))
+            if not rows:
+                break
+            fetched = [tuple(row) for row in rows]
+            if not fetched:
+                break
+            records.extend(fetched)
+        if len(records) > max_rows:
+            return records[:max_rows], True
+        return records, False
 
     def _set_statement_timeout(self, conn, raw_conn, timeout: float) -> None:
         """尝试设置语句级超时"""
@@ -219,7 +251,7 @@ class SqlExecutionManager:
             future = loop.run_in_executor(
                 self._executor,
                 self._execute_sync,
-                engine, sql, query_timeout,
+                engine, sql, query_timeout, max_rows,
             )
 
             # 使用 deadline 约束等待时间
@@ -241,21 +273,8 @@ class SqlExecutionManager:
                 raise DeadlineExceeded("请求处理超时")
 
             # 完成：获取结果（可能抛异常）
-            result = future.result()
-
-            # 截断结果
-            if result.row_count > max_rows:
-                logger.warning(
-                    f"查询结果超过 {max_rows} 行，已截断。"
-                    f"建议使用 LIMIT 或 WHERE 子句减少数据量。"
-                )
-                result = QueryResult(
-                    columns=result.columns,
-                    records=result.records[:max_rows],
-                    row_count=min(result.row_count, max_rows),
-                )
-
-            return result
+            # 截断与截断告警已在 _execute_sync 内完成，这里直接返回
+            return future.result()
 
         finally:
             with self._active_lock:

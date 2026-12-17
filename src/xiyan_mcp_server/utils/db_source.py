@@ -273,8 +273,8 @@ class HITLSQLDatabase(SQLDatabase):
 
         manager = get_sql_manager()
         if manager is None:
-            # 降级到同步路径（兼容未初始化 manager 的场景）
-            return self.fetch(sql_query, max_rows)
+            # 降级到同步路径（兼容未初始化 manager 的场景），放线程池避免阻塞事件循环
+            return await asyncio.to_thread(self.fetch, sql_query, max_rows)
 
         try:
             result = await manager.execute_async(
