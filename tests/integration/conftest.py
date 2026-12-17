@@ -4,7 +4,6 @@
 如果 Server 不可达，测试自动 skip。
 """
 
-import asyncio
 import pytest
 
 from tests.conftest import MCP_SERVER_URL

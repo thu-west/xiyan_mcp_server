@@ -4,6 +4,7 @@ import datetime, decimal
 from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import QueuePool
+from typing import Optional
 from .db_config import DBConfig
 
 # 连接池配置（适用于所有数据库类型）
@@ -20,17 +21,33 @@ POOL_CONFIG = {
 }
 
 
-def init_db_conn(db_config: DBConfig) -> Engine:
-    if db_config.dialect.lower() == 'sqlite':
+def build_pool_config(pool_size: int = 6, max_overflow: int = 0, pool_timeout: float = 5) -> dict:
+    """按 database_pool 配置生成 create_engine 的连接池参数（未给出的项沿用 POOL_CONFIG）"""
+    config = dict(POOL_CONFIG)
+    config.update(pool_size=pool_size, max_overflow=max_overflow, pool_timeout=pool_timeout)
+    return config
+
+
+def init_db_conn(db_config: DBConfig, pool_config: Optional[dict] = None) -> Engine:
+    """创建数据库引擎
+
+    Args:
+        db_config: 数据库连接配置
+        pool_config: create_engine 的连接池参数；为 None 时使用默认的 POOL_CONFIG（SQLite 不使用）
+    """
+    pool = POOL_CONFIG if pool_config is None else pool_config
+    args = (db_config.db_name, db_config.user_name, db_config.db_pwd, db_config.db_host, db_config.port)
+    dialect = db_config.dialect.lower()
+    if dialect == 'sqlite':
         return connect_to_sqlite(db_config.db_path)
-    elif db_config.dialect.lower() == 'mysql':
-        return connect_to_mysql(db_config.db_name, db_config.user_name, db_config.db_pwd, db_config.db_host, db_config.port)
-    elif db_config.dialect.lower() == 'postgresql':
-        return connect_to_pg(db_config.db_name, db_config.user_name, db_config.db_pwd, db_config.db_host, db_config.port)
-    elif db_config.dialect.lower() == 'greptimedb':
-        return connect_to_greptimedb(db_config.db_name, db_config.user_name, db_config.db_pwd, db_config.db_host, db_config.port)
-    elif db_config.dialect.lower() == 'greptimedb_mysql':
-        return connect_to_greptimedb_mysql(db_config.db_name, db_config.user_name, db_config.db_pwd, db_config.db_host, db_config.port)
+    elif dialect == 'mysql':
+        return connect_to_mysql(*args, pool_config=pool)
+    elif dialect == 'postgresql':
+        return connect_to_pg(*args, pool_config=pool)
+    elif dialect == 'greptimedb':
+        return connect_to_greptimedb(*args, pool_config=pool)
+    elif dialect == 'greptimedb_mysql':
+        return connect_to_greptimedb_mysql(*args, pool_config=pool)
     else:
         raise NotImplementedError
 
@@ -45,23 +62,26 @@ def connect_to_sqlite(db_path: str) -> Engine:
     return db_engine
 
 
-def connect_to_mysql(db_name, user_name, db_pwd, db_host, port) -> Engine:
+def connect_to_mysql(db_name, user_name, db_pwd, db_host, port, pool_config: Optional[dict] = None) -> Engine:
+    pool_config = POOL_CONFIG if pool_config is None else pool_config
     db_engine = create_engine(
         f"mysql+pymysql://{user_name}:{db_pwd}@{db_host}:{port}/{db_name}",
-        **POOL_CONFIG
+        **pool_config
     )
     return db_engine
 
 
-def connect_to_pg(db_name, user_name, db_pwd, db_host, port) -> Engine:
+def connect_to_pg(db_name, user_name, db_pwd, db_host, port, pool_config: Optional[dict] = None) -> Engine:
+    pool_config = POOL_CONFIG if pool_config is None else pool_config
     db_engine = create_engine(
         f"postgresql+psycopg2://{user_name}:{db_pwd}@{db_host}:{port}/{db_name}",
-        **POOL_CONFIG
+        **pool_config
     )
     return db_engine
 
 
-def connect_to_greptimedb(db_name, user_name, db_pwd, db_host, port) -> Engine:
+def connect_to_greptimedb(db_name, user_name, db_pwd, db_host, port, pool_config: Optional[dict] = None) -> Engine:
+    pool_config = POOL_CONFIG if pool_config is None else pool_config
     """
     连接到 GreptimeDB，使用自定义方言绕过 pg_catalog 兼容性问题
     """
@@ -91,11 +111,12 @@ def connect_to_greptimedb(db_name, user_name, db_pwd, db_host, port) -> Engine:
                 connect_timeout=15,
             )
 
-    db_engine = create_engine(conn_str, creator=creator, **POOL_CONFIG)
+    db_engine = create_engine(conn_str, creator=creator, **pool_config)
     return db_engine
 
 
-def connect_to_greptimedb_mysql(db_name, user_name, db_pwd, db_host, port) -> Engine:
+def connect_to_greptimedb_mysql(db_name, user_name, db_pwd, db_host, port, pool_config: Optional[dict] = None) -> Engine:
+    pool_config = POOL_CONFIG if pool_config is None else pool_config
     """
     连接到 GreptimeDB，使用 MySQL 协议（端口 4002）
     MySQL 协议兼容性更好，不需要自定义方言
@@ -106,7 +127,7 @@ def connect_to_greptimedb_mysql(db_name, user_name, db_pwd, db_host, port) -> En
     else:
         conn_str = f"mysql+pymysql://{user_name}@{db_host}:{port}/{db_name}"
 
-    db_engine = create_engine(conn_str, **POOL_CONFIG)
+    db_engine = create_engine(conn_str, **pool_config)
     return db_engine
 
 

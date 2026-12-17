@@ -2,7 +2,11 @@ version: '3.8'
 
 services:
   xiyan-mcp-server:
-    build: .
+    build:
+      context: .
+      # 默认不装本地 embedding 可选依赖；需要本地 embedding 模式时取消注释（镜像会大很多）
+      # args:
+      #   INSTALL_LOCAL_EMBEDDING: "true"
     # 不固定 container_name，允许 Compose 水平扩容
     # 每个容器保持单 worker，HTTP 扩容通过增加副本完成
     ports:

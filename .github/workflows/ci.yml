@@ -16,6 +16,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install ruff
+        run: pip install "ruff==0.11.7"
+
+      - name: Run ruff
+        run: ruff check .
+
   test:
     name: tests
     runs-on: ubuntu-latest
@@ -42,4 +61,4 @@ jobs:
         run: cp src/xiyan_mcp_server/config.example.yml src/xiyan_mcp_server/config.yml
 
       - name: Run unit tests
-        run: pytest
+        run: pytest --cov=xiyan_mcp_server --cov-report=term-missing:skip-covered

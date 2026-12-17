@@ -85,10 +85,6 @@ def test_static_structure():
     )
 
     # 验证 greptimedb_source 没有自己的 _run_query_with_timeout 定义（应已删除）
-    func_names2 = {
-        n.name for n in ast.walk(tree2)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
     # 文件里可能允许有局部定义，但要看是否还有 max_workers=1
     check(
         "greptimedb_source.py 不再定义 ThreadPoolExecutor(max_workers=1)",
@@ -143,7 +139,7 @@ def test_static_structure():
     # 验证 create_db_source 不再被调用（除了定义）
     create_db_source_calls = src5.count("create_db_source(") - 1  # 减去定义行
     check(
-        f"create_db_source 仅剩 1 次（get_db_source 内部）",
+        "create_db_source 仅剩 1 次（get_db_source 内部）",
         create_db_source_calls == 1,
         f"实际 {create_db_source_calls} 次",
     )
@@ -306,10 +302,8 @@ def test_unit_functionality():
     print("\n[2.5] embedding_service._session 创建")
     try:
         # 仅 API 模式会创建 _session
-        import xiyan_mcp_server.utils.embedding_service as es
         # 仅检查 _embed_api 内部能正确访问 _session
         # 由于不能 import sentence_transformers，我们用 mock
-        cfg = {"use_api": True, "api_url": "http://x", "api_key": "k", "model": "m"}
         # 强制走 API 模式
         # 构造一个极简的 EmbeddingService 实例（绕过本地模型加载）
         class MinimalES:
@@ -324,7 +318,6 @@ def test_unit_functionality():
         es_minimal = MinimalES()
         check("_session 已创建", hasattr(es_minimal, '_session'))
         # 验证 adapter 挂载
-        from urllib3.util import connection
         check(
             "_session 挂载 HTTPAdapter",
             es_minimal._session.get_adapter("http://x") is not None
@@ -429,8 +422,10 @@ def test_thread_safety():
                     results.append((i, f"err: {e}"))
 
         ts = [threading.Thread(target=worker_query, args=(i,)) for i in range(20)]
-        for t in ts: t.start()
-        for t in ts: t.join()
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
 
         success = sum(1 for _, r in results if r == 3)
         check(

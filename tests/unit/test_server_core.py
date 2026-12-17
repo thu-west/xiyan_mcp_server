@@ -1,8 +1,6 @@
 """server.py 核心函数单元测试（P0-GAP-08）"""
 
-import os
 import pytest
-from unittest.mock import patch, MagicMock
 import yaml
 
 from xiyan_mcp_server.server import (

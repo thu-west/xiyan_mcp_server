@@ -134,7 +134,7 @@ def main():
     
     # 显示索引信息
     info = indexer.get_index_info()
-    logger.info(f"索引完成！")
+    logger.info("索引完成！")
     logger.info(f"  索引名称: {indexer.index_name}")
     logger.info(f"  文档数量: {info.get('num_docs', 'N/A')}")
     

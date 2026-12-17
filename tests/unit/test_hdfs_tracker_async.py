@@ -14,17 +14,16 @@ import json
 import tempfile
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 try:
-    import pandas
+    import pandas  # noqa: F401  # 仅探测依赖是否可用
     _has_pandas = True
 except ImportError:
     _has_pandas = False
 
-from xiyan_mcp_server.runtime import Deadline, DeadlineExceeded, HdfsTimeoutConfig
+from xiyan_mcp_server.runtime import Deadline, HdfsTimeoutConfig
 from xiyan_mcp_server.utils.tracker_async import AsyncQueryTracker
 from xiyan_mcp_server.utils.hdfs_async import AsyncHDFSUploader
 
@@ -115,7 +114,7 @@ class TestAsyncQueryTracker:
             files = list(Path(tmpdir).glob("*.jsonl"))
             assert len(files) >= 1
             content = files[0].read_text(encoding="utf-8")
-            lines = [l for l in content.strip().split('\n') if l.strip()]
+            lines = [line for line in content.strip().split('\n') if line.strip()]
             assert len(lines) == 1
             # 单行：不含换行
             assert '\n' not in lines[0]

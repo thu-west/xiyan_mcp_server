@@ -5,12 +5,9 @@ import os
 import subprocess
 import sys
 import pytest
-from unittest.mock import patch
-from sqlalchemy import text
 
 from xiyan_mcp_server.utils import db_source
 from xiyan_mcp_server.utils.db_source import validate_sql_query
-from xiyan_mcp_server.utils.db_mschema import MSchema
 
 
 class TestValidateSqlQuery:

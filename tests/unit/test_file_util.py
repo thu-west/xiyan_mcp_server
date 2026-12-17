@@ -1,9 +1,5 @@
 """file_util 单元测试"""
 
-import json
-import os
-import pytest
-from pathlib import Path
 
 from xiyan_mcp_server.utils.file_util import (
     extract_sql_from_qwen,

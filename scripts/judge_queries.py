@@ -101,7 +101,7 @@ def build_judge_user_prompt(record: dict) -> str:
 
     parts.append(f"## LLM生成的SQL\n```sql\n{sql}\n```")
 
-    parts.append(f"## 执行结果")
+    parts.append("## 执行结果")
     parts.append(f"- 执行状态: {'成功' if exec_success else '失败'}")
     if exec_error:
         parts.append(f"- 错误信息: {exec_error[:500]}")
@@ -110,7 +110,7 @@ def build_judge_user_prompt(record: dict) -> str:
 
     if fields and preview:
         parts.append(f"- 返回列: {', '.join(fields)}")
-        parts.append(f"- 数据预览(前3行):")
+        parts.append("- 数据预览(前3行):")
         for i, row in enumerate(preview[:3]):
             parts.append(f"  [{i+1}] " + " | ".join(f"{f}={v}" for f, v in zip(fields, row)))
 

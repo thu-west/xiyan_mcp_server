@@ -59,6 +59,17 @@ Thumbs.db
 
 # Sensitive data
 src/xiyan_mcp_server/config.yml
+.env
+.env.*
+
+# Runtime artifacts（运行期产物，不进镜像）
+dataset/
+logs/
+query_results*/
+query_tracker_logs/
+*.db
+*.sqlite
+*.sqlite3
 
 # Misc
 *.md

@@ -44,7 +44,7 @@ def upload_single_file(spark, local_path: Path, hdfs_path: str):
 
     try:
         # 读取本地 Parquet 文件
-        print(f"📖 读取本地文件...")
+        print("📖 读取本地文件...")
         df = spark.read.parquet(str(local_path))
         row_count = df.count()
         print(f"   行数: {row_count:,}")
@@ -55,7 +55,7 @@ def upload_single_file(spark, local_path: Path, hdfs_path: str):
         print(f"\n📤 上传到 HDFS: {hdfs_path}")
         df.write.mode("overwrite").parquet(hdfs_path)
 
-        print(f"✓ 上传成功!")
+        print("✓ 上传成功!")
         return True
 
     except Exception as e:
@@ -72,7 +72,7 @@ def upload_directory(spark, local_dir: Path, hdfs_base_path: str, pattern: str =
         return
 
     print(f"\n{'='*60}")
-    print(f"批量上传模式")
+    print("批量上传模式")
     print(f"{'='*60}")
     print(f"源目录: {local_dir}")
     print(f"目标路径: {hdfs_base_path}")
@@ -92,7 +92,7 @@ def upload_directory(spark, local_dir: Path, hdfs_base_path: str, pattern: str =
 
     # 统计
     print(f"\n{'='*60}")
-    print(f"上传完成!")
+    print("上传完成!")
     print(f"{'='*60}")
     print(f"✓ 成功: {success_count}")
     print(f"✗ 失败: {fail_count}")
@@ -107,12 +107,11 @@ def verify_upload(spark, hdfs_path: str):
 
     try:
         # 列出 HDFS 目录
-        from pyspark.sql import DataFrame
 
         # 尝试读取验证
         df = spark.read.parquet(hdfs_path)
         count = df.count()
-        print(f"✓ 验证成功")
+        print("✓ 验证成功")
         print(f"  行数: {count:,}")
         print(f"  列数: {len(df.columns)}")
         return True

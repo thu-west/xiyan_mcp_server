@@ -51,7 +51,8 @@ INFRA_ERROR_TYPES = {"timeout", "connection_error", "planner_error", "permission
 
 def parse_tracker_records(path: Path) -> List[Dict]:
     text = path.read_text(encoding="utf-8")
-    dec = json.JSONDecoder(); idx = 0
+    dec = json.JSONDecoder()
+    idx = 0
     out = []
     while idx < len(text):
         while idx < len(text) and text[idx] in " \r\n\t":
@@ -59,7 +60,8 @@ def parse_tracker_records(path: Path) -> List[Dict]:
         if idx >= len(text):
             break
         obj, end = dec.raw_decode(text, idx)
-        out.append(obj); idx = end
+        out.append(obj)
+        idx = end
     return out
 
 
@@ -200,7 +202,7 @@ async def main_async(args):
     print(f"\n{'='*60}")
     print(f"infra rerun 汇总: 共 {len(infra_records)} 条 | judge 成功 {ok} | 失败 {fail}")
     print(f"  correct=True: {correct_count} | correct=False: {ok - correct_count}")
-    print(f"\n  category 分布:")
+    print("\n  category 分布:")
     for k, v in cat.most_common():
         print(f"    {k:30s} {v:>3}  ({v/ok*100:>5.1f}%)")
 

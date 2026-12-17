@@ -5,8 +5,6 @@ extract_relevant_schema, count_available_tables, QueryTracker._sanitize_tag
 """
 
 import json
-import pytest
-from pathlib import Path
 
 from xiyan_mcp_server.utils.query_tracker import (
     classify_error,

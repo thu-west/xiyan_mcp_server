@@ -1,7 +1,6 @@
 """greptimedb_dialect.py 单元测试（P0-GAP-01）"""
 
-import pytest
-from unittest.mock import MagicMock, PropertyMock
+from unittest.mock import MagicMock
 
 from xiyan_mcp_server.utils.greptimedb_dialect import (
     GreptimeDBInspector,

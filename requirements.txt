@@ -1,36 +1,17 @@
-# XiYan MCP Server 依赖
-# 基于本机实际版本 (Python 3.13)
-
-# MCP Server 核心
+# 与 pyproject.toml 的 [project].dependencies 保持一致；本地 embedding 模式另需 pip install '.[local-embedding]'
 mcp>=1.16.0,<2.0.0
-uvicorn>=0.34.2
-pydantic>=2.12.5
-
-# LLM 相关
-openai>=2.15.0
-httpx>=0.28.1
-
-# 数据库连接
-sqlalchemy>=1.4.54
-psycopg2-binary>=2.9.10
-mysql-connector-python>=9.1.0
-pymysql>=1.1.0
-
-# GreptimeDB 支持
-greptimedb-sqlalchemy>=0.1.7
-
-# LlamaIndex (用于 SQLDatabase)
-llama-index-core>=0.12.0
-
-# Embedding & Schema 过滤
-sentence-transformers>=5.2.0
-redis>=7.1.0
-numpy>=1.26.0
-
-# 工具库
-pandas>=2.0.0
-PyYAML>=6.0.3
-loguru>=0.7.0
-
-# SQL 验证（安全增强）
+llama-index-core>=0.14.12
+sqlalchemy>=1.4.0
+pymysql>=1.0.0
+redis>=5.0.0
+numpy>=1.24.0
+pyyaml>=6.0
 sqlparse>=0.4.4
+greptimedb-sqlalchemy>=0.1.0
+uvicorn>=0.30.0
+openai>=1.0.0
+httpx>=0.27.0
+requests>=2.31
+pandas>=2.0.0
+pyarrow>=14.0.0
+psycopg2-binary>=2.9.0

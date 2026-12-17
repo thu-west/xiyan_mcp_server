@@ -287,19 +287,19 @@ def gen_level5(tables: list) -> list:
 
     # 5b: 歧义查询 —— 15条
     if cpu_tables:
-        templates.append(f"查询CPU使用率最高的5个节点")
-        templates.append(f"CPU使用情况最近有什么变化")
+        templates.append("查询CPU使用率最高的5个节点")
+        templates.append("CPU使用情况最近有什么变化")
     if mem_tables:
-        templates.append(f"查看内存使用趋势")
-        templates.append(f"哪些节点的内存使用接近上限")
+        templates.append("查看内存使用趋势")
+        templates.append("哪些节点的内存使用接近上限")
     if latency_tables:
-        templates.append(f"查询延迟情况")
-        templates.append(f"延迟最近有没有变慢")
-        templates.append(f"P99延迟是否在可接受范围")
+        templates.append("查询延迟情况")
+        templates.append("延迟最近有没有变慢")
+        templates.append("P99延迟是否在可接受范围")
     if error_tables:
-        templates.append(f"查看错误日志")
-        templates.append(f"最近有没有报错")
-        templates.append(f"系统错误率是多少")
+        templates.append("查看错误日志")
+        templates.append("最近有没有报错")
+        templates.append("系统错误率是多少")
     templates.append("查看集群的整体性能指标")
     templates.append("分析最近一次性能下降的原因")
     templates.append("查看数据库的并发压力")

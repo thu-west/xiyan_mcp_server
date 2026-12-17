@@ -17,6 +17,7 @@ XiYan MCP Server 是一个基于 **Model Context Protocol (MCP)** 的自然语�
 | **传输协议** | streamable-http / stdio / SSE |
 | **默认端口** | `8000` |
 | **HTTP 端点** | `http://<host>:8000/mcp` |
+| **健康检查与指标** | `GET /health/live`、`GET /health/ready`、`GET /metrics`（仅 streamable-http 模式） |
 
 ---
 
@@ -30,7 +31,7 @@ XiYan MCP Server 是一个基于 **Model Context Protocol (MCP)** 的自然语�
   示例: "查询sundb_metrics库的sys_cpu_usage表前10条数据"
 
   工具 2: query_and_upload_to_hdfs
-  输入: query (自然语言), session_id (可选)
+  输入: query (自然语言), session_id / hdfs_path / run_tag (可选)
   输出: HDFS Parquet 文件路径
   示例: "查询sys_cpu_usage表前100条数据" →
   hdfs://user_custom_data/20250428_batch_001/parquet/result.parquet
@@ -65,7 +66,9 @@ XiYan MCP Server 是一个基于 **Model Context Protocol (MCP)** 的自然语�
 | 参数 | 类型 | 默认值 | 必需 | 说明 |
 |------|------|--------|------|------|
 | `query` | `string` | - | 是 | 自然语言查询 |
-| `session_id` | `string` | `""` | 否 | 会话 ID，用于 Parquet 文件命名（不传则使用时间戳） |
+| `session_id` | `string` | `""` | 否 | 会话 ID，用于 Parquet 文件命名（不传则使用时间戳；提供 `hdfs_path` 时忽略） |
+| `hdfs_path` | `string` | `""` | 否 | 自定义 HDFS 存储路径：留空自动生成；`filename` 作为文件名；`dir/` 作为目录；`dir/filename` 完整相对路径 |
+| `run_tag` | `string` | `None` | 否 | 实验运行标签，用于区分追踪日志文件名和记录字段 |
 
 **返回示例：**
 ```
@@ -78,7 +81,7 @@ XiYan MCP Server 是一个基于 **Model Context Protocol (MCP)** 的自然语�
 用户自然语言 → LLM (XiYanSQL-QwenCoder) → SQL
     → Schema 语义过滤（可选，Redis + Embedding）
     → 数据库执行 (GreptimeDB/CockroachDB/MySQL/...)
-    → SQL 错误自动修复（最多5次重试）
+    → SQL 错误自动修复（按错误类型区分，最多3次重试）
     → 结果格式化 (Markdown/JSON/CSV) 或 Parquet → HDFS
 ```
 
@@ -260,7 +263,7 @@ print(resp.json())
 │  │  1. Schema 语义过滤 (Redis + Embedding)      │   │
 │  │  2. LLM SQL 生成 (XiYanSQL-QwenCoder)        │   │
 │  │  3. SQL 安全执行 (白名单防注入)               │   │
-│  │  4. 错误自动修复 (最多5次迭代)               │   │
+│  │  4. 错误自动修复 (按错误类型重试，最多3次)       │   │
 │  │  5. 结果格式化 (Markdown/JSON/CSV/Parquet)    │   │
 │  └──────────────────────────────────────────────┘   │
 └───────────────────────┬─────────────────────────────┘
@@ -290,10 +293,15 @@ print(resp.json())
 |--------|----------|------|
 | `model` | `name`, `key`, `url` | LLM 模型配置，支持 ModelScope API 或本地 vLLM |
 | `database` | `dialect`, `host`, `port`, `database` | 数据库连接（支持 greptimedb, mysql, postgresql, sqlite, cockroachdb） |
-| `schema_filter` | `enabled`, `top_k`, `score_threshold` | Schema 语义过滤开关，基于 Redis + Embedding 检索相关表 |
-| `embedding` | `model`, `use_api`, `vector_dim` | Embedding 模型（云端 ModelScope API 或本地 vLLM） |
+| `schema_filter` | `enabled`, `top_k`, `score_threshold`, `table_list` | Schema 语义过滤开关，基于 Redis + Embedding 检索相关表；检索失败时，配置了 `table_list` 则使用表名清单模式，否则使用完整 Schema |
+| `embedding` | `model`, `use_api`, `vector_dim` | Embedding 模型（云端 ModelScope API 或本地 vLLM；`use_api: false` 为本地模型模式，需额外安装 `local-embedding` 可选依赖） |
 | `redis` | `host`, `port`, `index_name` | Redis 连接（存储 Schema 向量索引） |
 | `hdfs` | `enabled`, `remote_host`, `hdfs_root_dir` | HDFS 上传配置（SSH+SCP 方式） |
+| `runtime` | `max_in_flight`, `max_waiters`, `admission_wait_seconds`, `get_data_deadline_seconds`, `hdfs_deadline_seconds`, `max_result_rows` | 请求准入、排队与超时控制；默认 4 / 8 / 5 / 180 / 300 / 50000 |
+| `concurrency` | `llm`, `schema_metadata`, `sql`, `hdfs` | 各阶段并发上限；默认 2 / 2 / 4 / 2 |
+| `database_pool` | `pool_size`, `max_overflow`, `pool_timeout_seconds`, `query_timeout_seconds`, `metadata_reserved_connections` | 数据库连接池；默认 6 / 0 / 5 / 60 / 2；容量需满足 `pool_size + max_overflow >= concurrency.sql + metadata_reserved_connections`，否则启动校验失败 |
+| `hdfs_timeouts` | `connect_timeout_seconds`, `scp_timeout_seconds`, `put_timeout_seconds`, `kill_grace_seconds` | HDFS 上传超时；默认 10 / 60 / 120 / 2 |
+| `tracker` | `queue_capacity`, `batch_size`, `flush_interval_seconds`, `shutdown_flush_seconds` | 查询追踪日志的异步批量写入；默认 1000 / 50 / 1 / 5 |
 
 ---
 

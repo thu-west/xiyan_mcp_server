@@ -33,6 +33,7 @@
 - [安装](#安装)
 - [配置](#配置)
 - [启动服务](#启动服务)
+- [健康检查与监控](#健康检查与监控)
 - [API 使用](#api-使用)
 - [Docker 部署](#docker-部署)
 - [可用工具](#可用工具)
@@ -57,7 +58,7 @@
 - 灵活的 Embedding 模型配置（云端 API / 本地 vLLM）
 - 本地 vLLM 模型支持
 - 多格式输出（Markdown、JSON、CSV）
-- SQL 自动修复机制（最多 5 次重试）
+- SQL 自动修复机制（按错误类型区分重试次数，最多 3 次）
 
 ## 核心特性
 
@@ -76,10 +77,10 @@
 ### 性能优化
 - Redis 语义 Schema 检索
 - 列信息延迟加载
-- 全局数据库连接池（支持高并发查询）
-  - 基础连接池大小：10
-  - 最大额外连接数：20
-  - 总共支持最多 30 个并发数据库连接
+- 全局数据库连接池（支持高并发查询，通过 `config.yml` 的 `database_pool` 配置）
+  - 默认连接池大小：6（`pool_size`）
+  - 默认最大溢出连接数：0（`max_overflow`）
+  - 默认获取连接超时：5 秒（`pool_timeout_seconds`）
   - 自动连接回收与健康检查
 - SQL 自动错误修复
 - 多线程安全设计（支持 SQLite 并发访问）
@@ -99,7 +100,12 @@ cd xiyan_mcp_server
 
 # 安装依赖
 pip install -e .
+
+# 如使用本地 embedding 模型（config.yml 中 embedding.use_api: false），需额外安装可选依赖
+pip install -e '.[local-embedding]'
 ```
+
+使用云端 ModelScope API 或本地 vLLM API（`embedding.use_api: true`）时，`pip install -e .` 即可；只有本地 embedding 模型模式（`embedding.use_api: false`）需要安装 `local-embedding` 可选依赖（包含 `sentence-transformers`、`modelscope`，以及 modelscope pipeline 需要的 `addict`、`datasets`）。
 
 ### 方式 2：从 Release 安装
 
@@ -139,35 +145,66 @@ schema_filter:
   knowledge_dir: "json"
   top_k: 5
   score_threshold: 0.4
+  # table_list: "path/to/table_list.txt"  # 可选：表名清单文件（每行一个表名）
 ```
 
 **重要**：`json/` 目录必须包含数据库 Schema 的 JSON 格式说明文档，否则语义检索功能无法使用。这些文档需要手动编写或通过脚本生成。
 
 ### Redis 配置
+
+```yaml
+redis:
   host: "localhost"
   port: 6379
   password: ""
   index_name: "xiyan_schema"
 ```
 
-### 并发配置（可选）
+### 运行时与并发配置（可选）
 
-数据库连接池配置在 `src/xiyan_mcp_server/utils/db_util.py` 中修改：
+以下配置段在 `src/xiyan_mcp_server/config.example.yml` 中给出，省略时使用默认值：
 
-```python
-POOL_CONFIG = {
-    "pool_size": 10,          # 基础连接数
-    "max_overflow": 20,       # 最大额外连接数
-    "pool_timeout": 30,       # 获取连接超时（秒）
-    "pool_recycle": 3600,     # 连接回收时间（秒）
-    "pool_pre_ping": True,    # 连接健康检查
-}
+```yaml
+runtime:
+  max_in_flight: 4                # 单进程最大同时处理请求数
+  max_waiters: 8                  # 最大排队请求数
+  admission_wait_seconds: 5       # 排队等待上限（秒）
+  get_data_deadline_seconds: 180  # get_data 请求超时（秒）
+  hdfs_deadline_seconds: 300      # HDFS 请求超时（秒）
+  max_result_rows: 50000          # 结果最大行数（同时作用于 get_data 和 HDFS 导出）
+
+concurrency:
+  llm: 2                          # LLM 每组并发上限
+  schema_metadata: 2              # Schema 元数据并发上限
+  sql: 4                          # SQL 执行并发上限
+  hdfs: 2                         # HDFS 并发上限
+
+database_pool:
+  pool_size: 6                    # 连接池大小
+  max_overflow: 0                 # 最大溢出连接数
+  pool_timeout_seconds: 5         # 获取连接超时（秒）
+  query_timeout_seconds: 60       # 查询超时（秒）
+  metadata_reserved_connections: 2  # 元数据保留连接数
+
+hdfs_timeouts:
+  connect_timeout_seconds: 10     # SSH 连接超时（秒）
+  scp_timeout_seconds: 60         # SCP 传输超时（秒）
+  put_timeout_seconds: 120        # HDFS put 超时（秒）
+  kill_grace_seconds: 2           # 进程终止宽限期（秒）
+
+tracker:
+  queue_capacity: 1000            # 追踪队列容量
+  batch_size: 50                  # 批量写入大小
+  flush_interval_seconds: 1       # 刷新间隔（秒）
+  shutdown_flush_seconds: 5       # 关闭时刷新超时（秒）
 ```
 
 **说明**：
-- 默认支持最多 30 个并发数据库连接
-- 适用于高并发场景
-- 自动回收空闲连接，避免连接泄露
+- `runtime`：请求准入与超时控制。最多同时处理 `max_in_flight` 个请求，超出部分最多排队 `max_waiters` 个、等待不超过 `admission_wait_seconds` 秒；`max_result_rows` 同时限制 `get_data` 和 HDFS 导出的最大返回行数。
+- `concurrency`：各阶段并发上限（LLM、Schema 元数据、SQL、HDFS）。
+- `database_pool`：数据库连接池参数，直接作用于数据库引擎（不再修改 `utils/db_util.py` 的 `POOL_CONFIG`）。容量必须满足 `pool_size + max_overflow >= concurrency.sql + metadata_reserved_connections`，否则启动校验失败。默认 `pool_size: 6`、`max_overflow: 0`、`pool_timeout_seconds: 5`。
+- `hdfs_timeouts`：HDFS 上传的 SSH/SCP/put 超时与进程终止宽限期。
+- `tracker`：查询追踪日志的队列容量、批量写入大小、刷新间隔与关闭刷新超时。
 
 ### Embedding 配置（重要）
 
@@ -235,6 +272,18 @@ systemctl status xiyan-mcp-server
 tail -f /tmp/xiyan_server.log
 ```
 
+## 健康检查与监控
+
+以下接口仅在 `streamable-http` 模式下提供：
+
+| 接口 | 说明 |
+|---|---|
+| `GET /health/live` | 存活检查：进程存活即返回 200 `ok` |
+| `GET /health/ready` | 就绪检查：服务启动并完成初始化后返回 200 `ready`；初始化失败或排空（draining）时返回 503 |
+| `GET /metrics` | 以 JSON 格式返回运行时指标（活跃/等待/拒绝请求数、阶段耗时、连接池状态、事件循环延迟等） |
+
+`docker-compose.yml` 的健康检查使用 `/health/live`。
+
 ## API 使用
 
 ### 初始化会话
@@ -290,8 +339,11 @@ resp = requests.post(base_url, headers=headers, json=call_request, timeout=300)
 ### 方式 1：使用 Docker 命令
 
 ```bash
-# 构建镜像
+# 构建镜像（默认不含本地 embedding 依赖）
 docker build -t xiyan-mcp-server .
+
+# 如需本地 embedding 模型（embedding.use_api: false），构建时安装 local-embedding 可选依赖
+docker build --build-arg INSTALL_LOCAL_EMBEDDING=true -t xiyan-mcp-server .
 
 # 运行容器（stdio 模式）
 docker run -v $(pwd)/src/xiyan_mcp_server/config.yml:/app/src/xiyan_mcp_server/config.yml \
@@ -322,6 +374,8 @@ docker-compose down
 - 添加 Redis 和 GreptimeDB 依赖服务
 - 配置环境变量
 
+**说明**：默认镜像不包含本地 embedding 依赖，需要时使用 `INSTALL_LOCAL_EMBEDDING=true` 构建；容器以非 root 用户（UID 10001）运行。
+
 ## 可用工具
 
 ### get_data
@@ -334,6 +388,20 @@ docker-compose down
   - `markdown`：表格格式（默认）
   - `json`：JSON 格式
   - `csv`：CSV 格式
+
+### query_and_upload_to_hdfs
+
+通过自然语言查询数据库，将查询结果转换为 Parquet 文件并上传到 HDFS，返回 HDFS 文件路径（需要配置 `hdfs.enabled: true`）。
+
+参数：
+- `query`（必填）：自然语言查询问题，可包含 HDFS 路径描述
+- `session_id`（可选，默认 `""`）：会话 ID，用于 Parquet 文件命名（提供 `hdfs_path` 时忽略）
+- `hdfs_path`（可选，默认 `""`）：自定义 HDFS 存储路径
+  - 留空：自动生成时间戳目录和文件名
+  - `filename`：作为时间戳目录下的文件名，如 `my_report` → `{root}/{ts}_batch_001/parquet/my_report.parquet`
+  - `dir/`：以 `/` 结尾表示目录，文件名自动生成
+  - `dir/filename`：完整相对路径，如 `project/report` → `{root}/project/report.parquet`
+- `run_tag`（可选）：实验运行标签，用于区分追踪日志文件名和记录字段
 
 ## 项目架构
 
@@ -364,7 +432,7 @@ json/                   # Schema 知识库目录
 3. **Schema 优化**：基于 Redis 的语义检索 + 延迟加载
 4. **本地模型**：完整支持本地 vLLM 部署
 5. **输出格式**：支持 Markdown/JSON/CSV 三种格式
-6. **错误处理**：增强 SQL 修复逻辑（5 次重试）
+6. **错误处理**：增强 SQL 修复逻辑（按错误类型区分重试次数，最多 3 次）
 7. **配置分离**：Embedding 和主模型配置分离
 8. **Embedding 灵活性**：支持云端 API 和本地 vLLM 两种部署方式
 
@@ -398,6 +466,15 @@ python scripts/index_knowledge.py --config src/xiyan_mcp_server/config.yml
 python scripts/index_knowledge.py --config src/xiyan_mcp_server/config.yml --rebuild
 ```
 
+### 检索失败时的退回行为
+
+当 Schema 检索失败或 Schema 过滤初始化失败时：
+
+- 配置了 `schema_filter.table_list`（表名清单文件，每行一个表名）：使用表名清单模式的精简 M-Schema（与 `schema_filter.enabled: false` 时相同）；
+- 未配置 `table_list`：使用完整 Schema。
+
+> **提示**：库里表很多时建议配置 `schema_filter.table_list`，否则退回完整 Schema 可能超出模型上下文窗口，导致请求失败。
+
 ### 检查 Schema
 
 本项目无需独立检查脚本。可通过以下方式验证 Schema 配置正确性:
@@ -411,14 +488,17 @@ python scripts/index_knowledge.py --config src/xiyan_mcp_server/config.yml --reb
 ## 测试
 
 ```bash
-# 通用测试
-python test.py
+# 单元测试（默认，无需外部服务）
+pytest
 
-# 自然语言查询测试
-python test_natural_language_queries.py
+# 集成测试（需要 localhost:8000 上的 MCP Server）
+pytest -m integration
 
-# CockroachDB 测试
-python test_cockroachdb.py
+# 端到端批量查询测试
+pytest -m e2e
+
+# 带覆盖率运行
+pytest --cov=xiyan_mcp_server --cov-report=term-missing
 ```
 
 ## 常见问题
@@ -449,14 +529,15 @@ systemctl start redis
 
 ### 5. 并发连接数限制
 
-默认数据库连接池支持最多 30 个并发连接。如果需要更高的并发，请修改 `src/xiyan_mcp_server/utils/db_util.py` 中的 `POOL_CONFIG`：
+数据库连接池默认 `pool_size: 6`、`max_overflow: 0`、`pool_timeout_seconds: 5`。如果需要更高的并发，请在 `config.yml` 的 `database_pool` 段调整：
 
-```python
-"pool_size": 20,          # 增加基础连接数
-"max_overflow": 30,       # 增加最大额外连接数
+```yaml
+database_pool:
+  pool_size: 20             # 增加连接池大小
+  max_overflow: 30          # 增加最大溢出连接数
 ```
 
-**注意**：增加连接数需要确保数据库服务器能够处理相应数量的并发连接。
+**注意**：连接池容量必须满足 `pool_size + max_overflow >= concurrency.sql + metadata_reserved_connections`，否则启动校验失败；增加连接数还需要确保数据库服务器能够处理相应数量的并发连接。
 
 ### 6. 连接池耗尽
 
@@ -466,7 +547,7 @@ systemctl start redis
 - 数据库查询时间过长
 
 **解决方案**：
-- 增加连接池大小
+- 在 `config.yml` 的 `database_pool` 段增加 `pool_size` 或 `max_overflow`（容量需满足上面的校验条件）
 - 优化慢查询
 - 检查代码是否有连接泄露
 

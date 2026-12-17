@@ -25,7 +25,7 @@ from .runtime import (
 )
 from .utils.db_config import DBConfig
 from .utils.db_source import HITLSQLDatabase, shutdown_sql_executor
-from .utils.db_util import init_db_conn
+from .utils.db_util import build_pool_config, init_db_conn
 from .utils.file_util import extract_sql_from_qwen
 from .utils.hdfs_util import HDFSUploader, convert_to_parquet_and_upload
 from .utils.llm_util import call_openai_sdk_async
@@ -228,7 +228,14 @@ dialect = global_db_config.get("dialect", "mysql")
 # 如需更高吞吐，可按 vLLM 显存余量上调。
 _LLM_SEM = asyncio.Semaphore(2)
 # ── 查询结果最大行数（同时作用于 get_data 与 HDFS 导出）──
-_MAX_RESULT_ROWS = RuntimeConfig.from_dict(global_config).max_result_rows
+_STARTUP_RUNTIME_CONFIG = RuntimeConfig.from_dict(global_config)
+_MAX_RESULT_ROWS = _STARTUP_RUNTIME_CONFIG.max_result_rows
+# ── 数据库连接池参数（来自 config.yml 的 database_pool 段）──
+_DB_POOL_CONFIG = build_pool_config(
+    pool_size=_STARTUP_RUNTIME_CONFIG.database.pool_size,
+    max_overflow=_STARTUP_RUNTIME_CONFIG.database.max_overflow,
+    pool_timeout=_STARTUP_RUNTIME_CONFIG.database.pool_timeout_seconds,
+)
 # 规范化 dialect 作为 URL scheme（下划线不允许在 URL scheme 中）
 dialect_scheme = dialect.replace("_", "-")
 
@@ -243,7 +250,7 @@ def get_db_engine():
         with _db_engine_lock:
             # Double-check locking
             if _db_engine is None:
-                _db_engine = init_db_conn(global_xiyan_db_config)
+                _db_engine = init_db_conn(global_xiyan_db_config, pool_config=_DB_POOL_CONFIG)
                 logger.info("全局数据库引擎已初始化")
     return _db_engine
 
@@ -276,20 +283,26 @@ schema_filter_config = global_config.get("schema_filter", {})
 schema_filter_enabled = schema_filter_config.get("enabled", False)
 table_list_path = schema_filter_config.get("table_list", None)  # 可选：全量表模式用的表名清单
 
-# 加载 table_list（仅在 schema_filter 未启用时加载，与 config.yml 注释一致）
+# 加载 table_list：
+# - schema_filter 未启用时作为“全量表模式”的表名清单（_FULL_TABLE_LIST，与 config.yml 注释一致）；
+# - schema_filter 启用时仅作为检索失败的退回方案（_FALLBACK_TABLE_LIST），避免退回完整 Schema
+#   在表很多时超出模型上下文窗口。
 _FULL_TABLE_LIST = None
-if table_list_path and not schema_filter_enabled:
+_FALLBACK_TABLE_LIST = None
+if table_list_path:
     if not os.path.isabs(table_list_path):
         table_list_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), '..', '..', table_list_path
         )
     try:
         with open(table_list_path) as f:
-            _FULL_TABLE_LIST = [line.strip() for line in f if line.strip()]
-        logger.info(f"Loaded {len(_FULL_TABLE_LIST)} tables from {table_list_path}")
+            _FALLBACK_TABLE_LIST = [line.strip() for line in f if line.strip()]
+        logger.info(f"Loaded {len(_FALLBACK_TABLE_LIST)} tables from {table_list_path}")
     except Exception as e:
         logger.warning(f"Failed to load table list from {table_list_path}: {e}")
-        _FULL_TABLE_LIST = None
+        _FALLBACK_TABLE_LIST = None
+    if not schema_filter_enabled:
+        _FULL_TABLE_LIST = _FALLBACK_TABLE_LIST
 
 def _qualify_table_name(name: str) -> str:
     """为裸表名添加 schema 前缀（cockroachdb* → cockroach_logs.，已含 '.' → 原样，其它 → cockroach_metrics.）"""
@@ -317,6 +330,26 @@ def _build_table_only_mschema(table_names: list, db_name: str = "cockroach") -> 
         lines.append("[")
         lines.append("]")
     return "\n".join(lines)
+
+
+
+def _make_fallback_env(db_source, reason: str) -> DataBaseEnv:
+    """Schema 过滤不可用时的退回环境
+
+    配置了 table_list 时使用表名清单模式的精简 M-Schema（与 schema_filter.enabled=false 相同）；
+    否则沿用完整 Schema（原有行为）。
+    """
+    env = DataBaseEnv(db_source)
+    if _FALLBACK_TABLE_LIST:
+        env.mschema_str = _build_table_only_mschema(_FALLBACK_TABLE_LIST)
+        logger.warning(
+            f"{reason}；退回表名清单模式: {len(_FALLBACK_TABLE_LIST)} 张表, "
+            f"{len(env.mschema_str)} 字符"
+        )
+    else:
+        logger.warning(f"{reason}；使用完整 Schema")
+    return env
+
 
 embedding_config = global_config.get("embedding", {})
 redis_config = global_config.get("redis", {})
@@ -499,28 +532,51 @@ if schema_filter_enabled:
         get_redis_client()  # 测试连接
         logger.info("Schema 过滤已启用，Redis 连接测试成功")
     except Exception as e:
-        logger.warning(f"Schema 过滤初始化失败，将使用完整 Schema: {e}")
+        logger.warning(
+            f"Schema 过滤初始化失败，改为不过滤"
+            f"（{'表名清单模式' if _FALLBACK_TABLE_LIST else '完整 Schema'}）: {e}"
+        )
         schema_filter_enabled = False
+        # 与 schema_filter.enabled=false 保持一致：配置了 table_list 时走表名清单模式
+        _FULL_TABLE_LIST = _FALLBACK_TABLE_LIST
 
 logger.info("正在初始化 FastMCP...")
 
-# ── Lifespan 上下文管理器：初始化运行时组件（幂等，仅首次 session 执行） ──
-# 注意：FastMCP 的 lifespan 是 per-session 的（每次客户端 initialize 触发一次），
-# 不是 per-server。因此初始化必须幂等，清理不能在 session 结束时执行。
+# ── 运行时组件初始化（进程内只执行一次） ──
+# FastMCP 的 lifespan 是 per-session 的（每次客户端 initialize 触发一次），不是 per-server。
+# 因此：
+# - streamable-http 模式下，在 HTTP 服务启动时就初始化（见 _wrap_app_with_runtime_init），
+#   /health/ready 不必等到第一个 MCP 会话；
+# - 各 session 的 lifespan 仍会调用 _ensure_runtime_initialized()（stdio / sse 模式靠它初始化），
+#   已初始化时直接返回；初始化过程加锁，多个会话同时到达也只初始化一次；
+# - 清理不在 session 结束时执行，而是由进程退出时的 signal handler 处理。
 _lifespan_initialized = False
+_runtime_init_error: Optional[str] = None
+_runtime_init_lock: Optional[asyncio.Lock] = None
+_runtime_init_lock_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-@asynccontextmanager
-async def app_lifespan(app):
-    """FastMCP lifespan：初始化 RuntimeController、SqlExecutionManager、AsyncTracker
-    
-    初始化仅在首次 session 时执行一次。
-    清理不在 session 结束时执行，而是由进程退出时的 signal handler 处理。
+def _get_runtime_init_lock() -> asyncio.Lock:
+    """返回绑定到当前事件循环的初始化锁（事件循环变化时重建，便于测试）"""
+    global _runtime_init_lock, _runtime_init_lock_loop
+    loop = asyncio.get_running_loop()
+    if _runtime_init_lock is None or _runtime_init_lock_loop is not loop:
+        _runtime_init_lock = asyncio.Lock()
+        _runtime_init_lock_loop = loop
+    return _runtime_init_lock
+
+
+async def _ensure_runtime_initialized() -> None:
+    """初始化 RuntimeController、SqlExecutionManager、LLM Gateway、AsyncTracker 等（幂等、串行）
+
+    初始化失败时记录错误并抛出；之后的调用会再次尝试初始化。
     """
-    global _runtime_controller, _lifespan_initialized
-    
-    if not _lifespan_initialized:
-        # ── 首次 session：执行完整初始化 ──
+    global _runtime_controller, _lifespan_initialized, _runtime_init_error
+    if _lifespan_initialized:
+        return
+    async with _get_runtime_init_lock():
+        if _lifespan_initialized:
+            return
         try:
             # 1. 解析运行时配置
             runtime_config = RuntimeConfig.from_dict(global_config)
@@ -575,19 +631,46 @@ async def app_lifespan(app):
             # 9. 标记 ready
             rc.mark_ready()
             _lifespan_initialized = True
-            logger.info("Lifespan 初始化完成，服务已就绪")
+            logger.info("运行时组件初始化完成，服务已就绪")
             
+            _runtime_init_error = None
         except Exception as e:
-            logger.error(f"Lifespan 初始化失败: {e}", exc_info=True)
+            logger.error(f"运行时组件初始化失败: {e}", exc_info=True)
+            _runtime_init_error = str(e)
             if _runtime_controller is not None:
                 _runtime_controller.mark_init_failed(str(e))
             raise
-    
+
+
+@asynccontextmanager
+async def app_lifespan(app):
+    """FastMCP lifespan（per-session）：确保运行时组件已初始化"""
+    await _ensure_runtime_initialized()
+
     yield
-    
+
     # session 结束时不做任何清理。
     # FastMCP lifespan 是 per-session 的，客户端断开不应影响服务器状态。
     # 资源清理由进程退出时的 signal handler + sys.exit(0) 处理。
+
+
+def _wrap_app_with_runtime_init(app) -> None:
+    """让 Starlette app 在启动时（而不是第一个 MCP 会话时）初始化运行时组件
+
+    初始化失败不阻止服务启动：/health/ready 返回 503，后续会话会再次尝试初始化。
+    """
+    original_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan_with_runtime_init(starlette_app):
+        try:
+            await _ensure_runtime_initialized()
+        except Exception:
+            logger.error("启动时初始化运行时组件失败，/health/ready 将返回 503，后续会话会重试初始化")
+        async with original_lifespan(starlette_app) as state:
+            yield state
+
+    app.router.lifespan_context = lifespan_with_runtime_init
 
 
 mcp = FastMCP("xiyan", lifespan=app_lifespan, **mcp_config)
@@ -603,8 +686,14 @@ logger.info("正在注册资源和工具...")
         else "/" + global_db_config.get("database", "")
     )
 )
-def read_resource() -> str:
+async def read_resource() -> str:
     """读取数据库 Schema，支持 TTL 缓存和表数量限制"""
+    # 渲染 Schema 可能触发查库（延迟加载列信息），放到线程中执行，避免阻塞事件循环
+    return await asyncio.to_thread(_read_schema_resource_sync)
+
+
+def _read_schema_resource_sync() -> str:
+    """read_resource 的同步实现（在工作线程中执行）"""
     if is_shutting_down():
         return "服务器正在关闭，暂时不接受新请求"
 
@@ -641,9 +730,15 @@ def read_resource() -> str:
     return schema_str
 
 
-@mcp.resource(dialect_scheme + "://{table_name}")
-def read_resource(table_name) -> str:
+@mcp.resource(dialect_scheme + "://{table_name}", name="read_resource")
+async def read_table_resource(table_name: str) -> str:
     """Read table contents."""
+    # 反射表结构和查询都是同步 DB I/O，放到线程中执行，避免阻塞事件循环
+    return await asyncio.to_thread(_read_table_resource_sync, table_name)
+
+
+def _read_table_resource_sync(table_name: str) -> str:
+    """read_table_resource 的同步实现（在工作线程中执行）"""
     # 单次读取的行数上限，避免整表读入内存
     MAX_ROWS = 1000
     if is_shutting_down():
@@ -664,9 +759,12 @@ def read_resource(table_name) -> str:
         # 白名单验证后，使用参数化查询构建
         # 注意：由于 SQLAlchemy 的 text() 不支持表名参数化，我们依赖白名单验证
         # 白名单验证已经确保表名是安全的
-        from sqlalchemy import Table, select
-        table = Table(table_name, db_source.metadata_obj, autoload_with=db_engine)
-        query = select(table).limit(MAX_ROWS)
+        # 不做表反射（GreptimeDBSource 没有 metadata_obj，反射也会多一次查库）：
+        # 用轻量 TableClause 构造 SELECT *，“schema.表名”形式拆成 schema 与表名，由方言负责加引号
+        from sqlalchemy import literal_column, select, table as table_clause
+        schema_name, _, bare_name = table_name.rpartition(".")
+        table = table_clause(bare_name, schema=schema_name or None)
+        query = select(literal_column("*")).select_from(table).limit(MAX_ROWS)
         # 直接 str(query) 会把 LIMIT 渲染成绑定参数占位符，按字面量编译成可执行 SQL
         query_sql = str(query.compile(dialect=db_engine.dialect, compile_kwargs={"literal_binds": True}))
 
@@ -1301,8 +1399,7 @@ async def call_xiyan(
             env.mschema_str = sub_schema  # 覆盖为精简 Schema
 
         except Exception as e:
-            logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
-            env = DataBaseEnv(db_source)
+            env = _make_fallback_env(db_source, f"Schema 过滤失败: {e}")
     else:
         env = DataBaseEnv(db_source)
         if _FULL_TABLE_LIST:
@@ -1699,7 +1796,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
         try:
             retriever = get_schema_retriever(db_source)
         except Exception as e:
-            logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+            logger.warning(f"Schema 过滤失败: {e}")
 
     if not hdfs_path and schema_filter_enabled and retriever is not None:
         # 路径提取与 Schema 检索互不依赖：并发执行（检索仍然使用原始 query）
@@ -1712,7 +1809,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                     deadline=deadline,
                 )
             except Exception as e:
-                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+                logger.warning(f"Schema 过滤失败: {e}")
                 return None
 
         extracted_path, retrieval = await asyncio.gather(
@@ -1735,7 +1832,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                     deadline=deadline,
                 )
             except Exception as e:
-                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+                logger.warning(f"Schema 过滤失败: {e}")
 
     if extracted_path:
         hdfs_path = extracted_path
@@ -1751,11 +1848,17 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
 
     try:
         # 创建数据库环境
-        env = DataBaseEnv(db_source)
-
-        # Schema 过滤（如果启用）
         if sub_schema is not None:
+            # Schema 过滤成功：使用 Sub-Schema
+            env = DataBaseEnv(db_source)
             env.mschema_str = sub_schema
+        elif schema_filter_enabled:
+            # Schema 过滤启用但不可用：与 get_data 相同的退回策略
+            env = _make_fallback_env(db_source, "Schema 过滤未产出 Sub-Schema")
+        else:
+            env = DataBaseEnv(db_source)
+            if _FULL_TABLE_LIST:
+                env.mschema_str = _build_table_only_mschema(_FULL_TABLE_LIST)
 
         # 执行 SQL 查询（使用剥离路径后的查询文本）
         res = await sql_gen_and_execute(env, sql_query, deadline=deadline)
@@ -1897,6 +2000,8 @@ def _add_health_routes(mcp_app):
     
     async def health_ready(request):
         rc = _runtime_controller
+        if _runtime_init_error is not None and not _lifespan_initialized:
+            return PlainTextResponse("init failed", status_code=503)
         if rc is None:
             return PlainTextResponse("initializing", status_code=503)
         if rc.is_ready:
@@ -1963,6 +2068,9 @@ def main():
 
         # 添加健康检查路由（直接插入 router，不影响 SDK lifespan）
         _add_health_routes(app)
+
+        # 服务启动时即初始化运行时组件（不等第一个 MCP 会话）
+        _wrap_app_with_runtime_init(app)
 
         # 添加 TrustedHostMiddleware（Host 白名单）
         allowed_hosts = _get_allowed_hosts()
