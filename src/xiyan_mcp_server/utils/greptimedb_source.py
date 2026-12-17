@@ -16,6 +16,7 @@ from sqlalchemy.engine import Engine
 from .db_mschema import MSchema
 from .db_util import examples_to_str, preprocess_sql_query
 from .db_source import validate_sql_query, _run_query_with_timeout
+from ..runtime import DEFAULT_MAX_RESULT_ROWS
 
 logger = logging.getLogger(__name__)
 
@@ -334,7 +335,7 @@ class GreptimeDBSource:
         except Exception as e:
             return False, str(e)
 
-    async def fetch_async(self, sql_query: str, *, deadline, max_rows: int = 10000):
+    async def fetch_async(self, sql_query: str, *, deadline, max_rows: int = DEFAULT_MAX_RESULT_ROWS):
         """异步执行 SQL 查询（通过 SqlExecutionManager）
 
         Args:

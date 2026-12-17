@@ -73,6 +73,7 @@ from sqlalchemy import MetaData, Table, select, text
 from sqlalchemy.engine import Engine
 
 from .db_mschema import MSchema
+from ..runtime import DEFAULT_MAX_RESULT_ROWS
 from .db_util import examples_to_str, preprocess_sql_query
 
 # SQL 安全校验跳过开关的告警状态（每个进程最多告警一次）
@@ -250,13 +251,13 @@ class HITLSQLDatabase(SQLDatabase):
                     values.append(value[0])
         return values
     
-    def fetch(self, sql_query: str, max_rows: int = 10000):
+    def fetch(self, sql_query: str, max_rows: int = DEFAULT_MAX_RESULT_ROWS):
         """
         执行 SQL 查询，返回结果（同步接口，保留兼容）
 
         Args:
             sql_query: SQL 查询语句
-            max_rows: 最大返回行数（防止内存溢出，默认 10000）
+            max_rows: 最大返回行数（防止内存溢出，默认与 runtime.max_result_rows 的默认值一致）
 
         Returns:
             (status, records): status 为 True 时返回数据列表，False 时返回错误信息
@@ -284,7 +285,7 @@ class HITLSQLDatabase(SQLDatabase):
             logger.error(f"SQL fetch error: {e}")
             return False, str(e)
 
-    async def fetch_async(self, sql_query: str, *, deadline, max_rows: int = 10000):
+    async def fetch_async(self, sql_query: str, *, deadline, max_rows: int = DEFAULT_MAX_RESULT_ROWS):
         """异步执行 SQL 查询（通过 SqlExecutionManager）
 
         Args:

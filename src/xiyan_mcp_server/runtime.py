@@ -19,6 +19,10 @@ logger = logging.getLogger("xiyan_mcp_server.runtime")
 # Deadline：绝对截止时间传播
 # ═══════════════════════════════════════════════════════════
 
+# 单次查询最多返回的行数（runtime.max_result_rows 的默认值，也是各 fetch 接口的默认上限）
+DEFAULT_MAX_RESULT_ROWS = 50000
+
+
 class DeadlineExceeded(Exception):
     """请求处理超时"""
     pass
@@ -178,7 +182,7 @@ class RuntimeConfig:
     admission_wait_seconds: float = 5
     get_data_deadline_seconds: float = 180
     hdfs_deadline_seconds: float = 300
-    max_result_rows: int = 50000
+    max_result_rows: int = DEFAULT_MAX_RESULT_ROWS
 
     concurrency: ConcurrencyConfig = field(default_factory=ConcurrencyConfig)
     database: DatabasePoolConfig = field(default_factory=DatabasePoolConfig)
@@ -223,7 +227,7 @@ class RuntimeConfig:
             admission_wait_seconds=float(runtime.get("admission_wait_seconds", 5)),
             get_data_deadline_seconds=float(runtime.get("get_data_deadline_seconds", 180)),
             hdfs_deadline_seconds=float(runtime.get("hdfs_deadline_seconds", 300)),
-            max_result_rows=int(runtime.get("max_result_rows", 50000)),
+            max_result_rows=int(runtime.get("max_result_rows", DEFAULT_MAX_RESULT_ROWS)),
             concurrency=ConcurrencyConfig(
                 llm=int(concurrency.get("llm", 2)),
                 schema_metadata=int(concurrency.get("schema_metadata", 2)),

@@ -15,7 +15,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
 
-from ..runtime import Deadline, DeadlineExceeded
+from ..runtime import DEFAULT_MAX_RESULT_ROWS, Deadline, DeadlineExceeded
 
 logger = logging.getLogger("xiyan_mcp_server.sql_executor")
 
@@ -82,7 +82,7 @@ class SqlExecutionManager:
         }
 
     def _execute_sync(
-        self, engine, sql: str, query_timeout: float, max_rows: int = 10000
+        self, engine, sql: str, query_timeout: float, max_rows: int = DEFAULT_MAX_RESULT_ROWS
     ) -> QueryResult:
         """在工作线程中同步执行 SQL（供线程池 submit 使用）
 
@@ -203,7 +203,7 @@ class SqlExecutionManager:
         sql: str,
         *,
         deadline: Deadline,
-        max_rows: int = 10000,
+        max_rows: int = DEFAULT_MAX_RESULT_ROWS,
     ) -> QueryResult:
         """异步执行 SQL，受 deadline 和并发槽双重控制
 
