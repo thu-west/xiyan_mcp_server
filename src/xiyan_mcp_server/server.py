@@ -2,7 +2,6 @@ import argparse
 import asyncio
 import logging
 import signal
-from datetime import datetime
 from typing import Dict, Optional
 
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -11,6 +10,7 @@ from mcp.server import FastMCP
 from mcp.types import TextContent
 
 from . import config, http_routes, lifespan, resources, schema_env, sql_pipeline, state
+from . import tracking as tracking_mod
 from .database_env import DataBaseEnv
 from .runtime import (
     Deadline, DeadlineExceeded, ErrorCode, ServiceError,
@@ -160,37 +160,18 @@ async def call_xiyan(
             # 使用 Async Tracker（如果可用）
             async_tracker = get_async_tracker()
             if async_tracker is not None:
-                async_tracker.record({
-                    "timestamp": datetime.now().isoformat(),
-                    "nl_query": query,
-                    "tool": "get_data",
-                    "database": config.global_db_config.get("database", ""),
-                    "dialect": config.dialect,
-                    "format": format_type,
-                    "schema_filtered": schema_env.schema_filter_enabled,
-                    "initial_sql": tracking.get("initial_sql", ""),
-                    "exec_success": exec_success,
-                    "exec_error": tracking.get("exec_error"),
-                    "error_type": tracking.get("error_type"),
-                    "result_rows": result_rows,
-                    "result_preview": result_preview,
-                    "retry_count": len(retries_data),
-                    "retries": retries_data,
-                    "total_latency_ms": tracking.get("total_latency_ms", 0),
-                    "tables_used": tables_used,
-                    "fields": res.get("fields", []),
-                    "available_table_count": count_available_tables(full_schema),
-                    "relevant_schema": extract_relevant_schema(full_schema, tables_used),
-                    "filtered_table_names": filtered_tables,
-                    "stage2_enabled": retrieval_meta.get("stage2_enabled"),
-                    "stage1_top_n": retrieval_meta.get("stage1_top_n"),
-                    "stage2_top_m": retrieval_meta.get("stage2_top_m"),
-                    "stage1_tables": retrieval_meta.get("stage1_tables"),
-                    "stage2_tables": retrieval_meta.get("stage2_tables"),
-                    "stage2_model": retrieval_meta.get("stage2_model"),
-                    "run_tag": run_tag,
-                    "limit_injected": tracking.get("limit_injected"),
-                })
+                async_tracker.record(tracking_mod.build_query_record(
+                    tool="get_data",
+                    query=query,
+                    tracking=tracking,
+                    res=res,
+                    filtered_table_names=filtered_tables,
+                    retrieval_meta=retrieval_meta,
+                    run_tag=run_tag,
+                    format_type=format_type,
+                    include_result_preview=True,
+                    include_stage2_details=True,
+                ))
             else:
                 # 兼容路径：旧 Tracker
                 tracker = get_query_tracker()
@@ -607,33 +588,16 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                 # 使用 Async Tracker（如果可用）
                 async_tracker = get_async_tracker()
                 if async_tracker is not None:
-                    async_tracker.record({
-                        "timestamp": datetime.now().isoformat(),
-                        "nl_query": query,
-                        "tool": "query_and_upload_to_hdfs",
-                        "database": config.global_db_config.get("database", ""),
-                        "dialect": config.dialect,
-                        "hdfs_path": hdfs_path,
-                        "schema_filtered": schema_env.schema_filter_enabled,
-                        "initial_sql": tracking.get("initial_sql", ""),
-                        "exec_success": exec_success,
-                        "exec_error": tracking.get("exec_error"),
-                        "error_type": tracking.get("error_type"),
-                        "result_rows": result_rows,
-                        "retry_count": len(retries_data),
-                        "retries": retries_data,
-                        "total_latency_ms": tracking.get("total_latency_ms", 0),
-                        "tables_used": tables_used,
-                        "fields": res.get("fields", []),
-                        "available_table_count": count_available_tables(full_schema),
-                        "relevant_schema": extract_relevant_schema(full_schema, tables_used),
-                        "filtered_table_names": filtered_table_names,
-                        "stage2_enabled": retrieval_meta.get("stage2_enabled"),
-                        "stage1_top_n": retrieval_meta.get("stage1_top_n"),
-                        "stage2_top_m": retrieval_meta.get("stage2_top_m"),
-                        "run_tag": run_tag,
-                        "limit_injected": tracking.get("limit_injected"),
-                    })
+                    async_tracker.record(tracking_mod.build_query_record(
+                        tool="query_and_upload_to_hdfs",
+                        query=query,
+                        tracking=tracking,
+                        res=res,
+                        filtered_table_names=filtered_table_names,
+                        retrieval_meta=retrieval_meta,
+                        run_tag=run_tag,
+                        hdfs_path=hdfs_path,
+                    ))
                 else:
                     # 兼容路径：旧 Tracker
                     tracker = get_query_tracker()
