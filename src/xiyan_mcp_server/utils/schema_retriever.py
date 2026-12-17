@@ -371,10 +371,14 @@ class SchemaRetriever:
         query: str,
         database: Optional[str] = None,
         system_prefix: Optional[str] = None,
-        top_k: Optional[int] = None
+        top_k: Optional[int] = None,
+        *,
+        deadline: Optional[Deadline] = None
     ) -> List[str]:
         """检索并返回带前缀的表名列表（异步版本，与 retrieve_table_names 对应）"""
-        results = await self.retrieve_async(query, database, system_prefix, top_k)
+        results = await self.retrieve_async(
+            query, database, system_prefix, top_k, deadline=deadline
+        )
         return self._format_table_names(results)
 
     @staticmethod
@@ -453,6 +457,7 @@ class SchemaRetriever:
 
                 # ✨ 延迟加载：如果表的字段为空，尝试加载列信息
                 fields = table_info.get('fields', {})
+                loaded_lazily = False
                 if not fields and self.db_source and hasattr(self.db_source, '_load_table_columns'):
                     try:
                         # 解析 schema 和 table 名称
@@ -460,13 +465,25 @@ class SchemaRetriever:
                         if len(parts) == 2:
                             schema_name, table_name_only = parts
                             logger.info(f"延迟加载表列信息: {actual_table_name}")
+                            # 锁外调用：_load_table_columns 内部会自行获取表级锁（threading.Lock 不可重入）
                             self.db_source._load_table_columns(schema_name, table_name_only)
                             # 重新获取表信息（现在应该有字段了）
                             table_info = self.mschema.tables[actual_table_name]
-                            fields = table_info.get('fields', {})
-                            logger.info(f"延迟加载完成: {actual_table_name}, {len(fields)} 个字段")
+                            loaded_lazily = True
                     except Exception as e:
                         logger.warning(f"延迟加载失败 {actual_table_name}: {e}")
+
+                # 并发安全：其他线程可能正持有表级加载锁逐列写入，此时 fields 非空会让
+                # _load_table_columns 快速路径直接返回，因此必须在锁内读取字段浅拷贝，
+                # 等并发加载释放锁后再读；后续遍历和 add_table 都只用这份拷贝，不再共享原字典
+                if self.db_source and hasattr(self.db_source, '_get_table_loading_lock'):
+                    with self.db_source._get_table_loading_lock(actual_table_name):
+                        fields = dict(self.mschema.tables[actual_table_name].get('fields', {}))
+                else:
+                    fields = table_info.get('fields', {})
+
+                if loaded_lazily:
+                    logger.info(f"延迟加载完成: {actual_table_name}, {len(fields)} 个字段")
 
                 # 拼表注释：优先 mschema 已有 comment，否则从 KB embedding_content 截取
                 comment = table_info.get('comment', '')
@@ -590,7 +607,7 @@ class SchemaRetriever:
         else:
             # ── 单阶段路径（原有行为）──
             final_table_names = await self.retrieve_table_names_async(
-                query, database, system_prefix
+                query, database, system_prefix, deadline=deadline
             )
             meta["stage1_tables"] = final_table_names
 

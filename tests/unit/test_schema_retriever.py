@@ -270,6 +270,30 @@ class TestRetrieveAndBuild:
         assert sub_schema == "sub"
         assert seen_threads and seen_threads[0] != loop_thread
 
+    @pytest.mark.asyncio
+    async def test_single_stage_passes_deadline_to_async_embedding(
+        self, retriever, mock_embed, mock_redis
+    ):
+        mock_redis.ft.return_value.search.return_value = _make_search_results(
+            _make_doc("t1", "db1", 0.1)
+        )
+        async_svc = MagicMock()
+        async_svc.embed_single_async = AsyncMock(return_value=[0.1, 0.2, 0.3])
+        deadline = Deadline.after(10)
+        with patch(
+            "xiyan_mcp_server.utils.schema_retriever.get_async_embedding",
+            return_value=async_svc,
+        ), patch.object(retriever, "build_sub_schema", return_value="sub"):
+            names, sub_schema, meta = await retriever.retrieve_and_build(
+                "query", deadline=deadline
+            )
+
+        assert names == ["db1.t1"]
+        assert sub_schema == "sub"
+        assert meta["stage2_enabled"] is False
+        async_svc.embed_single_async.assert_awaited_once_with("query", deadline=deadline)
+        mock_embed.embed_single.assert_not_called()
+
 
 class TestTagvalsCache:
     """FT.TAGVALS 结果 TTL 缓存"""
@@ -362,3 +386,178 @@ class TestRetrieveAsyncOffload:
         result = await retriever.retrieve_async("query")
         assert [item["table_name"] for item in result] == ["t1"]
         assert seen_threads and seen_threads[0] != loop_thread
+
+
+class TestBuildSubSchemaConcurrency:
+    """build_sub_schema 与并发延迟加载列信息的互斥"""
+
+    class _SlowColumnLoader:
+        """模拟 GreptimeDBSource：按表加载锁 + 在持锁期间逐列写入 fields"""
+
+        def __init__(self, mschema, columns_by_table=None, delay=0.02):
+            self.mschema = mschema
+            self.columns_by_table = columns_by_table or {}
+            self.delay = delay
+            self._locks = {}
+            self._locks_lock = threading.Lock()
+
+        def _get_table_loading_lock(self, full_table_name):
+            with self._locks_lock:
+                if full_table_name not in self._locks:
+                    self._locks[full_table_name] = threading.Lock()
+                return self._locks[full_table_name]
+
+        def _load_table_columns(self, schema_name, table_name):
+            full_table_name = f"{schema_name}.{table_name}"
+            # 与 GreptimeDBSource 一致：fields 非空直接快速返回
+            if self.mschema.tables.get(full_table_name, {}).get("fields"):
+                return
+            lock = self._get_table_loading_lock(full_table_name)
+            with lock:
+                if self.mschema.tables.get(full_table_name, {}).get("fields"):
+                    return
+                for i, col in enumerate(self.columns_by_table.get(full_table_name, [])):
+                    if i > 0:
+                        time.sleep(self.delay)
+                    self.mschema.add_field(
+                        full_table_name, col, field_type="VARCHAR", comment=""
+                    )
+
+    @staticmethod
+    def _make_retriever(mschema, db_source):
+        cfg = {"index_name": "test_idx", "top_k": 5, "score_threshold": 0.6}
+        return SchemaRetriever(
+            MagicMock(), MagicMock(), mschema, cfg, db_source=db_source
+        )
+
+    @staticmethod
+    def _capture_sub_mschema(retriever, table_names):
+        """执行 build_sub_schema 并捕获其中的 sub_mschema 对象"""
+        captured = []
+
+        class CapturingMSchema(MSchema):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                captured.append(self)
+
+        with patch("xiyan_mcp_server.utils.db_mschema.MSchema", CapturingMSchema):
+            schema_str = retriever.build_sub_schema(table_names)
+        assert captured, "build_sub_schema 未创建 sub_mschema"
+        return schema_str, captured[-1]
+
+    def test_reader_waits_for_partial_load_and_never_sees_partial_columns(self):
+        ms = MSchema(db_id="db1")
+        ms.add_table("db1.t_slow", fields={})
+        loader = self._SlowColumnLoader(ms)
+        retriever = self._make_retriever(ms, loader)
+
+        partial_written = threading.Event()
+        release_rest = threading.Event()
+
+        def _writer():
+            # 模拟加载方持有表级锁，先写入一列，再等待读方并发进入后写入剩余列
+            with loader._get_table_loading_lock("db1.t_slow"):
+                ms.add_field("db1.t_slow", "col_a", field_type="VARCHAR", comment="")
+                partial_written.set()
+                assert release_rest.wait(5)
+                ms.add_field("db1.t_slow", "col_b", field_type="VARCHAR", comment="")
+                ms.add_field("db1.t_slow", "col_c", field_type="VARCHAR", comment="")
+
+        writer = threading.Thread(target=_writer)
+        writer.start()
+        assert partial_written.wait(5)
+
+        result = {}
+
+        def _reader():
+            try:
+                result["schema"] = retriever.build_sub_schema(["db1.t_slow"])
+            except Exception as e:  # noqa: BLE001
+                result["error"] = e
+
+        reader = threading.Thread(target=_reader)
+        reader.start()
+        # 读方此时已看到部分列（col_a），应被表级锁挡住，等待加载完成
+        time.sleep(0.1)
+        assert reader.is_alive()
+        release_rest.set()
+        reader.join(timeout=5)
+        writer.join(timeout=5)
+
+        assert "error" not in result
+        schema = result["schema"]
+        assert "col_a" in schema
+        assert "col_b" in schema
+        assert "col_c" in schema
+
+    def test_empty_table_reader_waits_for_lock_holder_and_gets_full_columns(self):
+        ms = MSchema(db_id="db1")
+        ms.add_table("db1.t_empty", fields={})
+        loader = self._SlowColumnLoader(ms)
+        retriever = self._make_retriever(ms, loader)
+
+        lock = loader._get_table_loading_lock("db1.t_empty")
+        holding = threading.Event()
+        release = threading.Event()
+
+        def _writer():
+            with lock:
+                holding.set()
+                assert release.wait(5)
+                ms.add_field("db1.t_empty", "col_x", field_type="VARCHAR", comment="")
+                ms.add_field("db1.t_empty", "col_y", field_type="VARCHAR", comment="")
+
+        writer = threading.Thread(target=_writer)
+        writer.start()
+        assert holding.wait(5)
+
+        result = {}
+
+        def _reader():
+            try:
+                result["schema"] = retriever.build_sub_schema(["db1.t_empty"])
+            except Exception as e:  # noqa: BLE001
+                result["error"] = e
+
+        reader = threading.Thread(target=_reader)
+        reader.start()
+        # 表为空时读方会进入 _load_table_columns 并在其内部锁上等待加载方
+        time.sleep(0.1)
+        assert reader.is_alive()
+        release.set()
+        reader.join(timeout=5)
+        writer.join(timeout=5)
+
+        assert "error" not in result
+        schema = result["schema"]
+        assert "col_x" in schema
+        assert "col_y" in schema
+
+    def test_sub_schema_fields_is_not_same_object_as_main_mschema(self):
+        ms = MSchema(db_id="db1")
+        ms.add_table("db1.t_loaded", fields={})
+        ms.add_field("db1.t_loaded", "id", field_type="INT", comment="")
+        loader = self._SlowColumnLoader(ms)
+        retriever = self._make_retriever(ms, loader)
+
+        schema_str, sub_mschema = self._capture_sub_mschema(
+            retriever, ["db1.t_loaded"]
+        )
+
+        assert "id" in schema_str
+        main_fields = ms.tables["db1.t_loaded"]["fields"]
+        sub_fields = sub_mschema.tables["db1.t_loaded"]["fields"]
+        assert sub_fields is not main_fields
+
+    def test_source_without_loading_lock_keeps_previous_behavior(self):
+        ms = MSchema(db_id="db1")
+        ms.add_table("db1.t_plain", fields={})
+        ms.add_field("db1.t_plain", "id", field_type="INT", comment="")
+        db_source = MagicMock(spec=["_load_table_columns"])
+        db_source._load_table_columns = MagicMock()
+        retriever = self._make_retriever(ms, db_source)
+
+        schema_str, _ = self._capture_sub_mschema(retriever, ["db1.t_plain"])
+
+        assert "id" in schema_str
+        db_source._load_table_columns.assert_not_called()
