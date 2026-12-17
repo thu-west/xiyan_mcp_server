@@ -407,7 +407,19 @@ docker-compose down
 
 ```
 src/xiyan_mcp_server/
-├── server.py           # MCP 服务入口
+├── server.py           # MCP 服务入口：FastMCP 实例、工具/资源注册、main()
+├── config.py           # 配置加载（导入时读取 config.yml）
+├── state.py            # 进程级单例：数据库、Redis、Embedding、Schema 检索器、运行时控制器
+├── schema_env.py       # Schema 过滤开关、表名清单与 Schema 缓存
+├── lifespan.py         # 运行时组件初始化（lifespan / 启动时）
+├── query_flow.py       # get_data 工具实现
+├── hdfs_flow.py        # query_and_upload_to_hdfs 工具实现
+├── sql_pipeline.py     # SQL 生成、执行与修复
+├── prompts.py          # SQL 生成与修复提示词
+├── tracking.py         # 查询追踪记录拼装
+├── resources.py        # Schema 资源读取
+├── http_routes.py      # 健康检查路由与 Host 白名单
+├── runtime.py          # 运行时契约：准入控制、deadline、错误码
 ├── database_env.py     # 数据库环境封装
 ├── config.yml          # 配置文件
 ├── config.example.yml  # 配置文件模板
