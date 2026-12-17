@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from xiyan_mcp_server import query_flow, server, sql_pipeline
+from xiyan_mcp_server import hdfs_flow, query_flow, sql_pipeline
 from xiyan_mcp_server import schema_env, state
 
 
@@ -96,7 +96,7 @@ async def test_hdfs_retrieval_failure_falls_back_to_table_list(
     db_source, failing_retriever, captured_env, monkeypatch
 ):
     monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", ["t_a"])
-    await server._hdfs_upload_impl("q", "", "/data/out.parquet", None)
+    await hdfs_flow._hdfs_upload_impl("q", "", "/data/out.parquet", None)
     assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
     assert db_source.mschema.full_render_calls == 0
 
@@ -106,6 +106,6 @@ async def test_hdfs_filter_disabled_uses_full_table_list_like_get_data(
 ):
     monkeypatch.setattr(schema_env, "schema_filter_enabled", False)
     monkeypatch.setattr(schema_env, "FULL_TABLE_LIST", ["t_a"])
-    await server._hdfs_upload_impl("q", "", "/data/out.parquet", None)
+    await hdfs_flow._hdfs_upload_impl("q", "", "/data/out.parquet", None)
     assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
     assert db_source.mschema.full_render_calls == 0

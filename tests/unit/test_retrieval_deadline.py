@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from xiyan_mcp_server import query_flow, server, sql_pipeline
+from xiyan_mcp_server import hdfs_flow, query_flow, server, sql_pipeline
 from xiyan_mcp_server import schema_env, state
 from xiyan_mcp_server.runtime import (
     Deadline,
@@ -28,7 +28,7 @@ def expired_retrieval(monkeypatch):
     monkeypatch.setattr(schema_env, "schema_filter_enabled", True)
     monkeypatch.setattr(state, "get_schema_retriever", lambda db_source: retriever)
     monkeypatch.setattr(sql_pipeline, "sql_gen_and_execute", sql_gen)
-    monkeypatch.setattr(server, "extract_hdfs_path_from_query", AsyncMock(return_value=""))
+    monkeypatch.setattr(hdfs_flow, "extract_hdfs_path_from_query", AsyncMock(return_value=""))
     return SimpleNamespace(retriever=retriever, sql_gen=sql_gen)
 
 
@@ -57,5 +57,5 @@ async def test_get_data_returns_deadline_error_response(expired_retrieval, monke
 @pytest.mark.parametrize("hdfs_path", ["", "/data/out.parquet"], ids=["concurrent", "sequential"])
 async def test_hdfs_retrieval_deadline_propagates(expired_retrieval, hdfs_path):
     with pytest.raises(DeadlineExceeded):
-        await server._hdfs_upload_impl("q", "", hdfs_path, None, deadline=Deadline.after(5))
+        await hdfs_flow._hdfs_upload_impl("q", "", hdfs_path, None, deadline=Deadline.after(5))
     expired_retrieval.sql_gen.assert_not_awaited()
