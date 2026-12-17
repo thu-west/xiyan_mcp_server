@@ -25,7 +25,7 @@ from .runtime import (
 )
 from .utils.db_config import DBConfig
 from .utils.db_source import HITLSQLDatabase, shutdown_sql_executor
-from .utils.db_util import init_db_conn
+from .utils.db_util import build_pool_config, init_db_conn
 from .utils.file_util import extract_sql_from_qwen
 from .utils.hdfs_util import HDFSUploader, convert_to_parquet_and_upload
 from .utils.llm_util import call_openai_sdk_async
@@ -228,7 +228,14 @@ dialect = global_db_config.get("dialect", "mysql")
 # 如需更高吞吐，可按 vLLM 显存余量上调。
 _LLM_SEM = asyncio.Semaphore(2)
 # ── 查询结果最大行数（同时作用于 get_data 与 HDFS 导出）──
-_MAX_RESULT_ROWS = RuntimeConfig.from_dict(global_config).max_result_rows
+_STARTUP_RUNTIME_CONFIG = RuntimeConfig.from_dict(global_config)
+_MAX_RESULT_ROWS = _STARTUP_RUNTIME_CONFIG.max_result_rows
+# ── 数据库连接池参数（来自 config.yml 的 database_pool 段）──
+_DB_POOL_CONFIG = build_pool_config(
+    pool_size=_STARTUP_RUNTIME_CONFIG.database.pool_size,
+    max_overflow=_STARTUP_RUNTIME_CONFIG.database.max_overflow,
+    pool_timeout=_STARTUP_RUNTIME_CONFIG.database.pool_timeout_seconds,
+)
 # 规范化 dialect 作为 URL scheme（下划线不允许在 URL scheme 中）
 dialect_scheme = dialect.replace("_", "-")
 
@@ -243,7 +250,7 @@ def get_db_engine():
         with _db_engine_lock:
             # Double-check locking
             if _db_engine is None:
-                _db_engine = init_db_conn(global_xiyan_db_config)
+                _db_engine = init_db_conn(global_xiyan_db_config, pool_config=_DB_POOL_CONFIG)
                 logger.info("全局数据库引擎已初始化")
     return _db_engine
 
