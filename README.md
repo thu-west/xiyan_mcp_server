@@ -105,7 +105,7 @@ pip install -e .
 pip install -e '.[local-embedding]'
 ```
 
-使用云端 ModelScope API 或本地 vLLM API（`embedding.use_api: true`）时，`pip install -e .` 即可；只有本地 embedding 模型模式（`embedding.use_api: false`）需要安装 `local-embedding` 可选依赖（包含 `sentence-transformers`、`modelscope`）。
+使用云端 ModelScope API 或本地 vLLM API（`embedding.use_api: true`）时，`pip install -e .` 即可；只有本地 embedding 模型模式（`embedding.use_api: false`）需要安装 `local-embedding` 可选依赖（包含 `sentence-transformers`、`modelscope`，以及 modelscope pipeline 需要的 `addict`、`datasets`）。
 
 ### 方式 2：从 Release 安装
 
