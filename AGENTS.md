@@ -4,7 +4,7 @@ XiYan MCP Server converts natural-language questions into SQL and executes them 
 
 ## Project Structure & Module Organization
 
-- `src/xiyan_mcp_server/` — package source. `server.py` is the MCP entry point, `runtime.py` holds the runtime contract, and `utils/` contains database, LLM, embedding, schema, HDFS, and logging modules.
+- `src/xiyan_mcp_server/` — package source. `server.py` is the MCP entry point, `runtime.py` holds the runtime contract, and `utils/` contains database, LLM, embedding, schema, and HDFS modules.
 - `tests/` — pytest suite split into `unit/`, `integration/`, and `e2e/` layers.
 - `scripts/` — maintenance and experiment tools (knowledge indexing, judge/batch queries, parquet/HDFS uploads).
 - `json/` — schema knowledge base; `docs/` — user and developer guides.
@@ -13,7 +13,7 @@ XiYan MCP Server converts natural-language questions into SQL and executes them 
 ## Build, Test, and Development Commands
 
 ```bash
-pip install -e ".[dev]"                            # package + dev dependencies
+pip install -e . "pytest>=8.0" "pytest-asyncio>=0.23" "pytest-cov>=5.0"  # package + test dependencies (same as CI)
 python -m xiyan_mcp_server                         # run in stdio mode
 python -m xiyan_mcp_server.server streamable-http --host 0.0.0.0 --port 8000
 pytest                                             # unit tests only (default)
@@ -30,7 +30,7 @@ Include `src/` in `PYTHONPATH`. Copy `src/xiyan_mcp_server/config.example.yml` t
 
 - Follow PEP 8; lint with `ruff`, format with `black`.
 - Use `snake_case` for functions and variables, `PascalCase` for classes; add type annotations.
-- Log through `utils/logger_util.py`; wrap database operations in try/except with repair logic.
+- Log through the standard library `logging` (`logging.getLogger(__name__)` per module); wrap database operations in try/except with repair logic.
 - Keep SQL-generation prompts in dedicated prompt modules rather than scattered through handlers.
 
 ## Testing Guidelines
