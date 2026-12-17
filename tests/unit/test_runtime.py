@@ -16,7 +16,6 @@ from xiyan_mcp_server.runtime import (
     ServiceError,
     error_response,
     RuntimeConfig,
-    ConcurrencyConfig,
     DatabasePoolConfig,
     RequestAdmission,
     RuntimeController,

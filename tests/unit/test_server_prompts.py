@@ -7,6 +7,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 SRC_DIR = Path(__file__).parent.parent.parent / "src" / "xiyan_mcp_server"
 SERVER_PY = SRC_DIR / "server.py"
 

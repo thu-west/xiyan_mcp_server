@@ -38,7 +38,7 @@ def run_ssh_command(command, timeout=120):
         command
     ]
 
-    print(f"  执行 SSH 命令...")
+    print("  执行 SSH 命令...")
 
     child = pexpect.spawn(" ".join(ssh_cmd), encoding='utf-8', timeout=timeout)
 
@@ -98,7 +98,7 @@ def run_scp_upload(local_files, remote_dir):
 
         # 检查输出中是否包含 100% 来判断成功
         if output and "100%" in output:
-            print(f"    ✓ 成功")
+            print("    ✓ 成功")
             success += 1
         else:
             print(f"    ✗ 失败: {output[:100] if output else 'No output'}")
@@ -188,7 +188,6 @@ hdfs dfs -ls {HDFS_TARGET_PATH} | head -20
 '''
 
     # 将脚本内容通过管道传输到远程并执行
-    echo_cmd = f"echo {shlex.quote(remote_script)} | bash"
     # 改为：先创建脚本文件，然后执行
 
     # 方法1: 使用 heredoc 在远程创建脚本

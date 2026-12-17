@@ -144,7 +144,7 @@ def main():
     )
 
     print(f"\n{'=' * 60}")
-    print(f"Schema 缓存预热完成！")
+    print("Schema 缓存预热完成！")
     print(f"  总表数:       {len(tables)}")
     print(f"  成功加载:     {success}")
     print(f"  失败:         {fail}")
@@ -153,7 +153,7 @@ def main():
     print(f"  缓存文件:     {cache_path}")
     print(f"  文件大小:     {file_size / 1024 / 1024:.2f} MB")
     if failed_tables:
-        print(f"\n  失败表列表（前 20 个）:")
+        print("\n  失败表列表（前 20 个）:")
         for name, err in failed_tables[:20]:
             print(f"    {name}: {err}")
     print(f"{'=' * 60}")

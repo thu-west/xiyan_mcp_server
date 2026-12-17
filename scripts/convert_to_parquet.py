@@ -8,14 +8,10 @@
 
 import argparse
 import json
-import re
-import csv
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import List
 
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 
 def convert_csv_to_parquet(csv_path: Path, output_path: Path) -> None:
@@ -61,7 +57,6 @@ def convert_markdown_to_parquet(md_path: Path, output_path: Path) -> None:
 
     # 查找表头行（包含 | 的行）
     table_lines = []
-    in_table = False
 
     for line in lines:
         if '|' in line and line.strip():

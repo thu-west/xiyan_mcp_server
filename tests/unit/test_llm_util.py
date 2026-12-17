@@ -1,7 +1,5 @@
 """llm_util.py 单元测试（P2-GAP-10）"""
 
-import pytest
-from unittest.mock import patch, MagicMock
 
 from xiyan_mcp_server.utils.llm_util import (
     _get_or_create_client,

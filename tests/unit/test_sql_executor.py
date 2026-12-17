@@ -11,7 +11,7 @@ import asyncio
 import logging
 import time
 import threading
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import sqlalchemy  # noqa: F401  # 预热延迟导入，避免并发计时用例首次执行计入导入耗时
@@ -19,7 +19,6 @@ import sqlalchemy  # noqa: F401  # 预热延迟导入，避免并发计时用例
 from xiyan_mcp_server.runtime import Deadline, DeadlineExceeded
 from xiyan_mcp_server.utils.sql_executor import (
     SqlExecutionManager,
-    QueryResult,
     init_sql_manager,
     get_sql_manager,
     shutdown_sql_manager,
@@ -144,7 +143,6 @@ class TestSqlConcurrency:
         engine = make_slow_engine(0.1)
         deadline = Deadline.after(10)
         peak = 0
-        peak_lock = asyncio.Lock()
 
         original_execute = manager._execute_sync
 

@@ -1,10 +1,8 @@
 """greptimedb_source.py 单元测试（P0-GAP-02）"""
 
-import json
 import logging
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
-from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from xiyan_mcp_server.runtime import Deadline
 from xiyan_mcp_server.utils.greptimedb_source import GreptimeDBSource

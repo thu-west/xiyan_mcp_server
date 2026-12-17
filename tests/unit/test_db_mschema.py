@@ -1,7 +1,5 @@
 """db_mschema.py 单元测试（P0-GAP-05）"""
 
-import json
-import pytest
 
 from xiyan_mcp_server.utils.db_mschema import MSchema
 

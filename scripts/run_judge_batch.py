@@ -42,7 +42,6 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import sys
 import time
 from pathlib import Path
@@ -188,7 +187,6 @@ def init_components(config: dict):
     system_prefix = db_cfg.get("system", "")
     redis_cfg = config.get("redis", {})
     embedding_cfg = config.get("embedding", {})
-    schema_filter_cfg = config.get("schema_filter", {})
 
     # Redis
     import redis
