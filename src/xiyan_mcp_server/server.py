@@ -227,6 +227,8 @@ dialect = global_db_config.get("dialect", "mysql")
 # 默认 2：既能拆掉"两个 batch 排队"的瓶颈，又不压爆 vLLM KV cache；
 # 如需更高吞吐，可按 vLLM 显存余量上调。
 _LLM_SEM = asyncio.Semaphore(2)
+# ── 查询结果最大行数（同时作用于 get_data 与 HDFS 导出）──
+_MAX_RESULT_ROWS = RuntimeConfig.from_dict(global_config).max_result_rows
 # 规范化 dialect 作为 URL scheme（下划线不允许在 URL scheme 中）
 dialect_scheme = dialect.replace("_", "-")
 
@@ -642,6 +644,8 @@ def read_resource() -> str:
 @mcp.resource(dialect_scheme + "://{table_name}")
 def read_resource(table_name) -> str:
     """Read table contents."""
+    # 单次读取的行数上限，避免整表读入内存
+    MAX_ROWS = 1000
     if is_shutting_down():
         return "服务器正在关闭，暂时不接受新请求"
     try:
@@ -662,9 +666,11 @@ def read_resource(table_name) -> str:
         # 白名单验证已经确保表名是安全的
         from sqlalchemy import Table, select
         table = Table(table_name, db_source.metadata_obj, autoload_with=db_engine)
-        query = select(table)
+        query = select(table).limit(MAX_ROWS)
+        # 直接 str(query) 会把 LIMIT 渲染成绑定参数占位符，按字面量编译成可执行 SQL
+        query_sql = str(query.compile(dialect=db_engine.dialect, compile_kwargs={"literal_binds": True}))
 
-        records, columns = db_source.fetch_with_column_name(str(query))
+        records, columns = db_source.fetch_with_column_name(query_sql)
         result = [",".join(map(str, row)) for row in records]
         return "\n".join([",".join(columns)] + result)
     except ValueError:
@@ -818,6 +824,19 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         "tables_used": [],
     }
 
+    async def _fetch_sql(sql: str):
+        """执行 SQL：有 deadline 走异步管理器，否则放线程池避免阻塞事件循环"""
+        try:
+            if deadline is not None:
+                return await db_env.database.fetch_async(
+                    sql, deadline=deadline, max_rows=_MAX_RESULT_ROWS
+                )
+            return await asyncio.to_thread(
+                db_env.database.fetch, sql, max_rows=_MAX_RESULT_ROWS
+            )
+        except ValueError as e:
+            return False, str(e)
+
     try:
         t_llm_queue = time.time()
         # 使用 LLM Gateway（支持分组限流 + deadline）
@@ -861,10 +880,7 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
 
         _data: list = []
         _columns: list = []
-        try:
-            fetch_result = db_env.database.fetch(sql_query)
-        except ValueError as e:
-            fetch_result = (False, str(e))
+        fetch_result = await _fetch_sql(sql_query)
         status = fetch_result[0]
         if status:
             _data, _columns = fetch_result[1]
@@ -888,6 +904,9 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
                 prev_sql = sql_query
                 initial_sql = sql_query  # 保留原始 SQL，大部分错误类型以此为基线
                 for idx in range(max_retries):
+                    if deadline is not None and deadline.expired():
+                        logger.warning("deadline 已过期，停止 SQL 修复")
+                        break
                     # 选基线：syntax_error 用上次产物增量修，其余类型从原始 SQL 出发
                     fix_base_sql = (
                         prev_sql if base_sql == "prev" else initial_sql
@@ -904,10 +923,7 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
                         f"Fixed SQL (Attempt {idx+1}/{max_retries}, "
                         f"type={error_type}): {repaired_sql}"
                     )
-                    try:
-                        fetch_result = db_env.database.fetch(repaired_sql)
-                    except ValueError as e:
-                        fetch_result = (False, str(e))
+                    fetch_result = await _fetch_sql(repaired_sql)
                     status = fetch_result[0]
                     if status:
                         _data, _columns = fetch_result[1]
@@ -940,7 +956,7 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         if status:
             # 内存截断代替 fetch_truncated 二次 SQL 执行
             truncated = []
-            for row in _data[:50000]:
+            for row in _data[:_MAX_RESULT_ROWS]:
                 truncated.append(tuple(
                     str(v)[:30] if v is not None else "" for v in row
                 ))
@@ -1274,6 +1290,7 @@ async def call_xiyan(
                 stage2_enabled=stage2_enabled,
                 stage1_top_n=stage1_n,
                 stage2_top_m=stage2_m,
+                deadline=deadline,
             )
             filtered_table_names = table_names[:]  # 复制一份
             logger.info(f"Schema 过滤：检索到 {len(table_names)} 个表: {table_names}")
@@ -1664,17 +1681,6 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
 
     logger.info(f"HDFS Upload Query: {query}, hdfs_path: {hdfs_path}")
 
-    # 如果没有显式提供 hdfs_path，尝试从自然语言查询中提取
-    sql_query = query  # 默认用于 SQL 生成
-    if not hdfs_path:
-        extracted_path = await extract_hdfs_path_from_query(query, deadline=deadline)
-        if extracted_path:
-            hdfs_path = extracted_path
-            logger.info(f"从自然语言查询中提取到 HDFS 路径: {hdfs_path}")
-            # 从 query 中剥离路径描述，避免干扰 SQL 生成
-            sql_query = _strip_path_clauses(query)
-            logger.info(f"剥离路径后的查询: {sql_query[:120]}")
-
     try:
         # 获取数据库连接
         db_source = get_db_source()
@@ -1682,26 +1688,74 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
         logger.error(f"数据库连接失败: {e}")
         return [TextContent(type="text", text=f"数据库连接失败: {str(e)}")]
 
+    # 如果没有显式提供 hdfs_path，尝试从自然语言查询中提取
+    sql_query = query  # 默认用于 SQL 生成
+    filtered_table_names = []
+    retrieval_meta: Dict = {}
+    sub_schema: Optional[str] = None
+
+    retriever = None
+    if schema_filter_enabled:
+        try:
+            retriever = get_schema_retriever(db_source)
+        except Exception as e:
+            logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+
+    if not hdfs_path and schema_filter_enabled and retriever is not None:
+        # 路径提取与 Schema 检索互不依赖：并发执行（检索仍然使用原始 query）
+        async def _retrieve_schema():
+            try:
+                return await retriever.retrieve_and_build(
+                    query,
+                    database=global_db_config.get("database"),
+                    system_prefix=global_system_prefix,
+                    deadline=deadline,
+                )
+            except Exception as e:
+                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+                return None
+
+        extracted_path, retrieval = await asyncio.gather(
+            extract_hdfs_path_from_query(query, deadline=deadline),
+            _retrieve_schema(),
+        )
+    else:
+        # 其他组合（已给出 hdfs_path 或未启用 Schema 过滤）保持原有顺序
+        extracted_path = (
+            await extract_hdfs_path_from_query(query, deadline=deadline)
+            if not hdfs_path else ""
+        )
+        retrieval = None
+        if schema_filter_enabled and retriever is not None:
+            try:
+                retrieval = await retriever.retrieve_and_build(
+                    query,
+                    database=global_db_config.get("database"),
+                    system_prefix=global_system_prefix,
+                    deadline=deadline,
+                )
+            except Exception as e:
+                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+
+    if extracted_path:
+        hdfs_path = extracted_path
+        logger.info(f"从自然语言查询中提取到 HDFS 路径: {hdfs_path}")
+        # 从 query 中剥离路径描述，避免干扰 SQL 生成
+        sql_query = _strip_path_clauses(query)
+        logger.info(f"剥离路径后的查询: {sql_query[:120]}")
+
+    if retrieval is not None:
+        table_names, sub_schema, retrieval_meta = retrieval
+        filtered_table_names = table_names[:]
+        logger.info(f"Schema 过滤：检索到 {len(table_names)} 个表: {table_names}")
+
     try:
         # 创建数据库环境
         env = DataBaseEnv(db_source)
 
         # Schema 过滤（如果启用）
-        filtered_table_names = []
-        retrieval_meta: Dict = {}
-        if schema_filter_enabled:
-            try:
-                retriever = get_schema_retriever(db_source)
-                table_names, sub_schema, retrieval_meta = await retriever.retrieve_and_build(
-                    query,
-                    database=global_db_config.get("database"),
-                    system_prefix=global_system_prefix
-                )
-                filtered_table_names = table_names[:]
-                logger.info(f"Schema 过滤：检索到 {len(table_names)} 个表: {table_names}")
-                env.mschema_str = sub_schema
-            except Exception as e:
-                logger.warning(f"Schema 过滤失败，使用完整 Schema: {e}")
+        if sub_schema is not None:
+            env.mschema_str = sub_schema
 
         # 执行 SQL 查询（使用剥离路径后的查询文本）
         res = await sql_gen_and_execute(env, sql_query, deadline=deadline)

@@ -17,6 +17,9 @@ from typing import List, Dict, Optional
 
 from openai import AsyncOpenAI
 
+from ..runtime import Deadline
+from .llm_gateway import get_llm_gateway
+
 logger = logging.getLogger(__name__)
 
 
@@ -84,6 +87,7 @@ class Stage2Filter:
             api_key=self.api_key,
             base_url=self.api_url,
             timeout=self.timeout,
+            max_retries=0,
         )
         logger.info(
             f"Stage2Filter 初始化: model={self.model_name}, url={self.api_url}, "
@@ -181,17 +185,23 @@ class Stage2Filter:
         query: str,
         candidates: List[Dict],
         top_m: int,
+        *,
+        deadline: Optional[Deadline] = None,
     ) -> List[Dict]:
         """
-        从候选表中精筛出 top_m 张最相关的表（异步版本）
+        从候选表中精筛出 top_m 张最相关的表
 
-        与 sync 版差异：LLM 调用走 ``run_in_executor`` + ``_STAGE2_SEM`` 限流，
-        让 event loop 在 vLLM 网络阻塞期间可服务其他请求。
+        模型调用有两条路径：
+        - 传入了 ``deadline`` 且全局 LLM Gateway 已初始化时，走
+          ``gateway.chat_completion(group="stage2")``，受请求 deadline 与
+          网关分组限流约束；
+        - 否则退回内部 ``AsyncOpenAI`` 客户端，由 ``_STAGE2_SEM`` 限流。
 
         Args:
             query: 用户自然语言问题
             candidates: 候选表列表（每个元素含 table_name 等字段）
             top_m: 期望保留的表数量
+            deadline: 请求级绝对截止时间（可选，为 None 时不走网关）
 
         Returns:
             精筛后的候选表列表（candidates 的子集），按模型给出的相关性顺序排列
@@ -224,19 +234,43 @@ class Stage2Filter:
             f"n_candidates={len(candidates)} top_m={top_m} prompt_chars={len(prompt)}"
         )
 
-        # 调用模型（异步 + Semaphore 限流）
+        # 调用模型：有 deadline 且 LLM Gateway 已初始化时走网关（受 deadline
+        # 与分组限流约束），否则退回内部客户端 + _STAGE2_SEM 限流。
+        # 网关必须在调用时获取：Stage2Filter 可能在 lifespan 之前就已创建。
         # Qwen3 通过 chat_template_kwargs.enable_thinking 控制是否产出 <think> 段
         # vLLM/OpenAI-compat endpoint 支持 extra_body 透传非标准参数
+        gateway = get_llm_gateway() if deadline is not None else None
         try:
-            async with _STAGE2_SEM:
-                completion = await self._client.chat.completions.create(
+            if gateway is not None:
+                # 请求级超时取配置 timeout 与 deadline 剩余时间的较小值；
+                # 网关 create_kwargs 中 **kwargs 写在后面，这里的 timeout 会覆盖默认值
+                completion = await gateway.chat_completion(
+                    base_url=self.api_url,
+                    api_key=self.api_key,
                     model=self.model_name,
                     messages=[{"role": "user", "content": prompt}],
+                    deadline=deadline,
+                    group="stage2",
                     temperature=self.temperature,
                     extra_body={
-                        "chat_template_kwargs": {"enable_thinking": self.enable_thinking}
+                        "chat_template_kwargs": {
+                            "enable_thinking": self.enable_thinking
+                        }
                     },
+                    timeout=min(self.timeout, deadline.remaining()),
                 )
+            else:
+                async with _STAGE2_SEM:
+                    completion = await self._client.chat.completions.create(
+                        model=self.model_name,
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=self.temperature,
+                        extra_body={
+                            "chat_template_kwargs": {
+                                "enable_thinking": self.enable_thinking
+                            }
+                        },
+                    )
         except Exception as e:
             # 把完整错误打到 logger.error，并连同 prompt 头尾片段一起暴露给上层
             logger.error(

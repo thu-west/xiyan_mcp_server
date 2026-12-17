@@ -138,8 +138,9 @@ class AsyncEmbeddingService:
             "model": self._model_name,
             "input": texts,
         }
-        # ModelScope 云端需要 encoding_format 参数
-        if not self._use_vllm_format and "modelscope" in self._api_url:
+        # 与同步 EmbeddingService._embed_api 保持一致：
+        # 非 vLLM 格式统一携带 encoding_format，vLLM 格式（OpenAI 兼容）不携带
+        if not self._use_vllm_format:
             payload["encoding_format"] = "float"
 
         try:

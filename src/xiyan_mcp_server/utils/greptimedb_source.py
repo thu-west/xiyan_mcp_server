@@ -4,6 +4,7 @@ GreptimeDB 专用数据源类
 由于 llama_index.SQLDatabase 在初始化时会使用 SQLAlchemy 自动加载表结构，
 这与 GreptimeDB 的 pg_catalog 不兼容，因此需要自定义实现。
 """
+import asyncio
 import logging
 import os
 import threading
@@ -307,14 +308,25 @@ class GreptimeDBSource:
             result = conn.execute(query, {"max_num": max_num})
             return [row[0] for row in result if row[0] is not None]
     
-    def fetch(self, sql_query: str) -> Tuple[bool, Any]:
-        """执行 SQL 查询（同步接口，保留兼容）"""
+    def fetch(self, sql_query: str, max_rows: Optional[int] = None) -> Tuple[bool, Any]:
+        """执行 SQL 查询（同步接口，保留兼容）
+
+        Args:
+            sql_query: SQL 查询语句
+            max_rows: 最大返回行数；传了才截断，不传时返回全部结果
+        """
         sql_query = preprocess_sql_query(sql_query)
         validate_sql_query(sql_query)
 
         try:
             columns, records = _run_query_with_timeout(self._engine, sql_query)
             records = [tuple(row) for row in records]
+            if max_rows is not None and len(records) > max_rows:
+                logger.warning(
+                    f"查询结果超过 {max_rows} 行，已截断。"
+                    f"建议使用 LIMIT 或 WHERE 子句减少数据量。"
+                )
+                records = records[:max_rows]
             return True, (records, columns)
         except TimeoutError as e:
             logger.warning(f"SQL fetch timeout: {sql_query[:200]}...")
@@ -340,7 +352,8 @@ class GreptimeDBSource:
 
         manager = get_sql_manager()
         if manager is None:
-            return self.fetch(sql_query)
+            # 降级到同步路径（兼容未初始化 manager 的场景），放线程池避免阻塞事件循环
+            return await asyncio.to_thread(self.fetch, sql_query, max_rows)
 
         try:
             result = await manager.execute_async(

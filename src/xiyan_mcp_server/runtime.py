@@ -172,6 +172,7 @@ class RuntimeConfig:
     admission_wait_seconds: float = 5
     get_data_deadline_seconds: float = 180
     hdfs_deadline_seconds: float = 300
+    max_result_rows: int = 50000
 
     concurrency: ConcurrencyConfig = field(default_factory=ConcurrencyConfig)
     database: DatabasePoolConfig = field(default_factory=DatabasePoolConfig)
@@ -193,6 +194,8 @@ class RuntimeConfig:
             raise ValueError("runtime.get_data_deadline_seconds 必须 > 0")
         if self.hdfs_deadline_seconds <= 0:
             raise ValueError("runtime.hdfs_deadline_seconds 必须 > 0")
+        if self.max_result_rows <= 0:
+            raise ValueError("runtime.max_result_rows 必须 > 0")
         self.database.validate()
         # 交叉校验：连接池容量需满足实际 SQL 并发 + 元数据保留
         required = self.concurrency.sql + self.database.metadata_reserved_connections
@@ -223,6 +226,7 @@ class RuntimeConfig:
             admission_wait_seconds=float(runtime.get("admission_wait_seconds", 5)),
             get_data_deadline_seconds=float(runtime.get("get_data_deadline_seconds", 180)),
             hdfs_deadline_seconds=float(runtime.get("hdfs_deadline_seconds", 300)),
+            max_result_rows=int(runtime.get("max_result_rows", 50000)),
             concurrency=ConcurrencyConfig(
                 llm=int(concurrency.get("llm", 2)),
                 schema_metadata=int(concurrency.get("schema_metadata", 2)),

@@ -150,6 +150,22 @@ class TestRuntimeConfig:
         with pytest.raises(ValueError, match="max_in_flight"):
             cfg.validate()
 
+    def test_max_result_rows_default(self):
+        cfg = RuntimeConfig()
+        assert cfg.max_result_rows == 50000
+        assert RuntimeConfig.from_dict({}).max_result_rows == 50000
+
+    def test_max_result_rows_from_dict(self):
+        cfg = RuntimeConfig.from_dict({"runtime": {"max_result_rows": 1234}})
+        assert cfg.max_result_rows == 1234
+        cfg.validate()
+
+    def test_max_result_rows_rejects_invalid(self):
+        for invalid in (0, -1):
+            cfg = RuntimeConfig(max_result_rows=invalid)
+            with pytest.raises(ValueError, match="max_result_rows"):
+                cfg.validate()
+
     def test_database_pool_validation_pass(self):
         db = DatabasePoolConfig(pool_size=6, max_overflow=0)
         db.validate()  # 6 >= 4 + 2

@@ -3,11 +3,17 @@ Schema 检索服务模块
 
 负责语义检索和 Sub-Schema 构建。
 """
+import asyncio
 import json
 import logging
+import threading
+import time
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 import numpy as np
+
+from ..runtime import Deadline
+from .embedding_async import get_async_embedding
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +35,7 @@ class SchemaRetriever:
         config: dict,
         db_source=None,
         stage2_filter=None,
+        tagvals_cache_ttl: float = 300,
     ):
         """
         初始化检索服务
@@ -44,6 +51,7 @@ class SchemaRetriever:
                 - stage2: 二级筛选配置，含 enabled / stage1_top_n / stage2_top_m
             db_source: 数据库源对象（可选，用于延迟加载列信息）
             stage2_filter: Stage2Filter 实例（可选，启用二级筛选时必须传入）
+            tagvals_cache_ttl: FT.TAGVALS 结果缓存 TTL（秒），默认 300
         """
         self.redis = redis_client
         self.embedding_service = embedding_service
@@ -52,6 +60,11 @@ class SchemaRetriever:
         self.index_name = config.get("index_name", "xiyan_schema")
         self.top_k = config.get("top_k", 5)
         self.score_threshold = config.get("score_threshold", 0.6)
+
+        # FT.TAGVALS 结果缓存：((完整标签列表), 过期 monotonic 时间)
+        self.tagvals_cache_ttl = tagvals_cache_ttl
+        self._tagvals_cache: Optional[Tuple[List[str], float]] = None
+        self._tagvals_lock = threading.Lock()
 
         # 二级筛选配置
         stage2_cfg = config.get("stage2", {}) or {}
@@ -104,6 +117,48 @@ class SchemaRetriever:
             if self.stage3_table_descriptions:
                 logger.info(f"Stage3 描述已加载: {len(self.stage3_table_descriptions)} 张表 (from {stage3_dir})")
 
+    def _get_cached_database_tags(self) -> Optional[List[str]]:
+        """读取未过期的 FT.TAGVALS 缓存（线程安全），未命中或过期返回 None"""
+        with self._tagvals_lock:
+            cached = self._tagvals_cache
+            if cached is None:
+                return None
+            tags, expire_at = cached
+            if time.monotonic() < expire_at:
+                return tags
+        return None
+
+    def _get_all_database_tags(self) -> List[str]:
+        """获取 FT.TAGVALS 的完整结果（带 TTL 缓存；查询失败或结果为空时不写入缓存）"""
+        cached = self._get_cached_database_tags()
+        if cached is not None:
+            return cached
+
+        try:
+            all_tags = self.redis.execute_command("FT.TAGVALS", self.index_name, "database")
+        except Exception as e:
+            logger.warning(f"获取标签失败: {e}")
+            return []
+        if not all_tags:
+            return []
+
+        tags = [tag.decode() if isinstance(tag, bytes) else tag for tag in all_tags]
+        if not tags:
+            return []
+
+        expire_at = time.monotonic() + self.tagvals_cache_ttl
+        with self._tagvals_lock:
+            self._tagvals_cache = (tags, expire_at)
+        return tags
+
+    @staticmethod
+    def _match_database_tags(prefix: str, all_tags: List[str]) -> List[str]:
+        """按不区分大小写的前缀过滤标签（每次调用实时计算）"""
+        prefix_lower = prefix.lower()
+        matched = [tag for tag in all_tags if tag.lower().startswith(prefix_lower)]
+        logger.info(f"系统前缀 '{prefix}' (小写: {prefix_lower}) 匹配到标签: {matched}")
+        return matched
+
     def _get_matched_database_tags(self, prefix: str) -> List[str]:
         """
         从 Redis 获取所有匹配前缀的 database 标签
@@ -113,23 +168,93 @@ class SchemaRetriever:
         这里使用不区分大小写的前缀匹配。
         """
         try:
-            # 使用 FT.TAGVALS 获取所有 database 字段的值
-            all_tags = self.redis.execute_command("FT.TAGVALS", self.index_name, "database")
+            all_tags = self._get_all_database_tags()
             if not all_tags:
                 return []
-
-            # 使用不区分大小写的前缀匹配
-            prefix_lower = prefix.lower()
-            matched = [
-                tag.decode() if isinstance(tag, bytes) else tag
-                for tag in all_tags
-                if (tag.decode() if isinstance(tag, bytes) else tag).lower().startswith(prefix_lower)
-            ]
-            logger.info(f"系统前缀 '{prefix}' (小写: {prefix_lower}) 匹配到标签: {matched}")
-            return matched
+            return self._match_database_tags(prefix, all_tags)
         except Exception as e:
             logger.warning(f"获取标签失败: {e}")
             return []
+
+    async def _get_matched_database_tags_async(self, prefix: str) -> List[str]:
+        """异步版本：缓存未命中时把 FT.TAGVALS 查询放入线程池执行"""
+        try:
+            all_tags = self._get_cached_database_tags()
+            if all_tags is None:
+                all_tags = await asyncio.to_thread(self._get_all_database_tags)
+            if not all_tags:
+                return []
+            return self._match_database_tags(prefix, all_tags)
+        except Exception as e:
+            logger.warning(f"获取标签失败: {e}")
+            return []
+
+    def _build_filter_str(
+        self,
+        database: Optional[str],
+        system_prefix: Optional[str],
+        matched_tags: List[str],
+    ) -> str:
+        """根据 system_prefix（优先于 database）构造 Redis 过滤表达式"""
+        if system_prefix:
+            if matched_tags:
+                # 使用 | 分隔多个标签实现并集查询
+                tags_joined = " | ".join(matched_tags)
+                return f"@database:{{{tags_joined}}}"
+            return "*"
+        if database:
+            return f"@database:{{{database}}}"
+        return "*"
+
+    def _build_knn_query(self, k: int, filter_str: str):
+        """构建最终 KNN 查询对象"""
+        from redis.commands.search.query import Query
+
+        base_query = f"({filter_str})=>[KNN {k} @embedding $query_vec AS score]"
+        return (
+            Query(base_query)
+            .return_fields("table_name", "friendly_name", "description", "database", "score")
+            .sort_by("score")
+            .paging(0, k)   # ← 关键：Redis Query 默认 LIMIT 0 10，会把 KNN 返回的 k 条结果截到 10 条
+            .dialect(2)
+        )
+
+    def _search_redis(self, query_obj, query_bytes: bytes):
+        """执行 Redis KNN 检索"""
+        return self.redis.ft(self.index_name).search(
+            query_obj,
+            query_params={"query_vec": query_bytes}
+        )
+
+    def _parse_search_results(self, results, ignore_threshold: bool) -> List[Dict]:
+        """解析 Redis 检索结果并转换为表信息列表（同步/异步路径共用）"""
+        retrieved = []
+        effective_threshold = 0.0 if ignore_threshold else self.score_threshold
+        logger.info(
+            f"Redis 搜索返回 {len(results.docs)} 个原始文档（阈值={effective_threshold}"
+            f"{', ignore_threshold=True' if ignore_threshold else ''}）"
+        )
+        for doc in results.docs:
+            score = float(doc.score) if hasattr(doc, 'score') else 0.0
+            # Redis 返回的是距离，转换为相似度（余弦距离：1 - distance）
+            similarity = 1 - score
+
+            logger.debug(f"表: {doc.table_name}, 距离: {score:.4f}, 相似度: {similarity:.4f}")
+
+            if similarity >= effective_threshold:
+                retrieved.append({
+                    "table_name": doc.table_name,
+                    "friendly_name": getattr(doc, 'friendly_name', ''),
+                    "description": getattr(doc, 'description', ''),
+                    "database": getattr(doc, 'database', ''),
+                    "score": similarity
+                })
+
+        logger.info(f"检索到 {len(retrieved)} 个相关表（阈值: {effective_threshold}）")
+        for item in retrieved:
+            logger.debug(f"  - {item['table_name']}: {item['score']:.3f}")
+
+        return retrieved
 
     def retrieve(
         self,
@@ -154,8 +279,6 @@ class SchemaRetriever:
         Returns:
             检索结果列表
         """
-        from redis.commands.search.query import Query
-
         k = top_k or self.top_k
 
         # 生成查询向量
@@ -163,63 +286,59 @@ class SchemaRetriever:
         query_bytes = np.array(query_embedding, dtype=np.float32).tobytes()
 
         # 构建过滤条件
-        filter_str = "*"
-        if system_prefix:
-            matched_tags = self._get_matched_database_tags(system_prefix)
-            if matched_tags:
-                # 使用 | 分隔多个标签实现并集查询
-                tags_joined = " | ".join(matched_tags)
-                filter_str = f"@database:{{{tags_joined}}}"
-        elif database:
-            filter_str = f"@database:{{{database}}}"
-
-        # 构建最终 KNN 查询
-        base_query = f"({filter_str})=>[KNN {k} @embedding $query_vec AS score]"
+        matched_tags = self._get_matched_database_tags(system_prefix) if system_prefix else []
+        filter_str = self._build_filter_str(database, system_prefix, matched_tags)
 
         # 执行查询
         try:
-            query_obj = (
-                Query(base_query)
-                .return_fields("table_name", "friendly_name", "description", "database", "score")
-                .sort_by("score")
-                .paging(0, k)   # ← 关键：Redis Query 默认 LIMIT 0 10，会把 KNN 返回的 k 条结果截到 10 条
-                .dialect(2)
+            query_obj = self._build_knn_query(k, filter_str)
+            results = self._search_redis(query_obj, query_bytes)
+            return self._parse_search_results(results, ignore_threshold)
+        except Exception as e:
+            logger.error(f"检索失败: {e}")
+            # 降级：返回空列表，使用完整 Schema
+            return []
+
+    async def retrieve_async(
+        self,
+        query: str,
+        database: Optional[str] = None,
+        system_prefix: Optional[str] = None,
+        top_k: Optional[int] = None,
+        ignore_threshold: bool = False,
+        *,
+        deadline: Optional[Deadline] = None,
+    ) -> List[Dict]:
+        """
+        检索与查询最相关的表（异步版本，返回值与 retrieve 完全一致）
+
+        向量化在有 deadline 且 AsyncEmbeddingService 已初始化时走异步 embedding，
+        否则通过 asyncio.to_thread 复用同步 embedding，避免阻塞事件循环。
+        """
+        k = top_k or self.top_k
+
+        # 生成查询向量
+        async_embedding = get_async_embedding() if deadline is not None else None
+        if async_embedding is not None:
+            query_embedding = await async_embedding.embed_single_async(query, deadline=deadline)
+        else:
+            query_embedding = await asyncio.to_thread(self.embedding_service.embed_single, query)
+        query_bytes = np.array(query_embedding, dtype=np.float32).tobytes()
+
+        # 构建过滤条件
+        matched_tags = (
+            await self._get_matched_database_tags_async(system_prefix)
+            if system_prefix else []
+        )
+        filter_str = self._build_filter_str(database, system_prefix, matched_tags)
+
+        # 执行查询（Redis KNN 为同步调用，移出事件循环）
+        try:
+            query_obj = self._build_knn_query(k, filter_str)
+            results = await asyncio.to_thread(
+                self._search_redis, query_obj, query_bytes
             )
-
-            results = self.redis.ft(self.index_name).search(
-                query_obj,
-                query_params={"query_vec": query_bytes}
-            )
-
-            # 解析结果
-            retrieved = []
-            effective_threshold = 0.0 if ignore_threshold else self.score_threshold
-            logger.info(
-                f"Redis 搜索返回 {len(results.docs)} 个原始文档（阈值={effective_threshold}"
-                f"{', ignore_threshold=True' if ignore_threshold else ''}）"
-            )
-            for doc in results.docs:
-                score = float(doc.score) if hasattr(doc, 'score') else 0.0
-                # Redis 返回的是距离，转换为相似度（余弦距离：1 - distance）
-                similarity = 1 - score
-
-                logger.debug(f"表: {doc.table_name}, 距离: {score:.4f}, 相似度: {similarity:.4f}")
-
-                if similarity >= effective_threshold:
-                    retrieved.append({
-                        "table_name": doc.table_name,
-                        "friendly_name": getattr(doc, 'friendly_name', ''),
-                        "description": getattr(doc, 'description', ''),
-                        "database": getattr(doc, 'database', ''),
-                        "score": similarity
-                    })
-
-            logger.info(f"检索到 {len(retrieved)} 个相关表（阈值: {effective_threshold}）")
-            for item in retrieved:
-                logger.debug(f"  - {item['table_name']}: {item['score']:.3f}")
-
-            return retrieved
-
+            return self._parse_search_results(results, ignore_threshold)
         except Exception as e:
             logger.error(f"检索失败: {e}")
             # 降级：返回空列表，使用完整 Schema
@@ -245,8 +364,30 @@ class SchemaRetriever:
             带前缀的表名列表 (e.g., ["sundb_metrics.sys_cpu_usage"])
         """
         results = self.retrieve(query, database, system_prefix, top_k)
-        # 使用 database.table_name 格式，与 GreptimeDBSource 中的 mschema 保持一致
-        # 注意：将 database 字段转换为小写，因为数据库中的 schema 名是小写的
+        return self._format_table_names(results)
+
+    async def retrieve_table_names_async(
+        self,
+        query: str,
+        database: Optional[str] = None,
+        system_prefix: Optional[str] = None,
+        top_k: Optional[int] = None,
+        *,
+        deadline: Optional[Deadline] = None
+    ) -> List[str]:
+        """检索并返回带前缀的表名列表（异步版本，与 retrieve_table_names 对应）"""
+        results = await self.retrieve_async(
+            query, database, system_prefix, top_k, deadline=deadline
+        )
+        return self._format_table_names(results)
+
+    @staticmethod
+    def _format_table_names(results: List[Dict]) -> List[str]:
+        """将检索结果格式化为带前缀的表名列表
+
+        使用 database.table_name 格式，与 GreptimeDBSource 中的 mschema 保持一致
+        注意：将 database 字段转换为小写，因为数据库中的 schema 名是小写的
+        """
         return [f"{item['database'].lower()}.{item['table_name']}" for item in results]
 
     def build_sub_schema(self, table_names: List[str], skip_lazy_load: bool = False) -> str:
@@ -316,6 +457,7 @@ class SchemaRetriever:
 
                 # ✨ 延迟加载：如果表的字段为空，尝试加载列信息
                 fields = table_info.get('fields', {})
+                loaded_lazily = False
                 if not fields and self.db_source and hasattr(self.db_source, '_load_table_columns'):
                     try:
                         # 解析 schema 和 table 名称
@@ -323,13 +465,25 @@ class SchemaRetriever:
                         if len(parts) == 2:
                             schema_name, table_name_only = parts
                             logger.info(f"延迟加载表列信息: {actual_table_name}")
+                            # 锁外调用：_load_table_columns 内部会自行获取表级锁（threading.Lock 不可重入）
                             self.db_source._load_table_columns(schema_name, table_name_only)
                             # 重新获取表信息（现在应该有字段了）
                             table_info = self.mschema.tables[actual_table_name]
-                            fields = table_info.get('fields', {})
-                            logger.info(f"延迟加载完成: {actual_table_name}, {len(fields)} 个字段")
+                            loaded_lazily = True
                     except Exception as e:
                         logger.warning(f"延迟加载失败 {actual_table_name}: {e}")
+
+                # 并发安全：其他线程可能正持有表级加载锁逐列写入，此时 fields 非空会让
+                # _load_table_columns 快速路径直接返回，因此必须在锁内读取字段浅拷贝，
+                # 等并发加载释放锁后再读；后续遍历和 add_table 都只用这份拷贝，不再共享原字典
+                if self.db_source and hasattr(self.db_source, '_get_table_loading_lock'):
+                    with self.db_source._get_table_loading_lock(actual_table_name):
+                        fields = dict(self.mschema.tables[actual_table_name].get('fields', {}))
+                else:
+                    fields = table_info.get('fields', {})
+
+                if loaded_lazily:
+                    logger.info(f"延迟加载完成: {actual_table_name}, {len(fields)} 个字段")
 
                 # 拼表注释：优先 mschema 已有 comment，否则从 KB embedding_content 截取
                 comment = table_info.get('comment', '')
@@ -376,6 +530,7 @@ class SchemaRetriever:
         stage2_enabled: Optional[bool] = None,
         stage1_top_n: Optional[int] = None,
         stage2_top_m: Optional[int] = None,
+        deadline: Optional[Deadline] = None,
     ) -> Tuple[List[str], str, Dict]:
         """
         一站式方法：检索表并构建 Sub-Schema
@@ -387,6 +542,7 @@ class SchemaRetriever:
             stage2_enabled: 临时覆盖配置中的 stage2.enabled（None 表示用配置默认值）
             stage1_top_n: 临时覆盖配置中的 stage2.stage1_top_n
             stage2_top_m: 临时覆盖配置中的 stage2.stage2_top_m
+            deadline: 请求绝对截止时间（可选，透传给异步 embedding 和 Stage-2）
 
         Returns:
             (最终表名列表, Sub-Schema 字符串, meta)
@@ -423,14 +579,12 @@ class SchemaRetriever:
             # 注意：粗召回阶段忽略 score_threshold，严格返回 N 张候选，
             # 让阈值过滤不干扰 (N, M) 配比实验的控制变量。
             # 精度问题交给 Stage 2 模型负责。
-            stage1_results = self.retrieve(
+            stage1_results = await self.retrieve_async(
                 query, database, system_prefix, top_k=n,
                 ignore_threshold=True,
+                deadline=deadline,
             )
-            stage1_table_names = [
-                f"{item['database'].lower()}.{item['table_name']}"
-                for item in stage1_results
-            ]
+            stage1_table_names = self._format_table_names(stage1_results)
             meta["stage1_tables"] = stage1_table_names
 
             # 给候选表补充 embedding_content（KB 描述全文），供 stage2 精筛时参考
@@ -445,19 +599,18 @@ class SchemaRetriever:
                 query=query,
                 candidates=stage1_results,
                 top_m=m,
+                deadline=deadline,
             )
-            final_table_names = [
-                f"{item['database'].lower()}.{item['table_name']}"
-                for item in stage2_results
-            ]
+            final_table_names = self._format_table_names(stage2_results)
             meta["stage2_tables"] = final_table_names
             meta["stage2_model"] = getattr(self.stage2_filter, "model_name", None)
         else:
             # ── 单阶段路径（原有行为）──
-            final_table_names = self.retrieve_table_names(
-                query, database, system_prefix
+            final_table_names = await self.retrieve_table_names_async(
+                query, database, system_prefix, deadline=deadline
             )
             meta["stage1_tables"] = final_table_names
 
-        sub_schema = self.build_sub_schema(final_table_names)
+        # build_sub_schema 内的延迟加载会同步查 DB，放入线程池避免阻塞事件循环
+        sub_schema = await asyncio.to_thread(self.build_sub_schema, final_table_names)
         return final_table_names, sub_schema, meta

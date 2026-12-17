@@ -200,23 +200,18 @@ class TestValueErrorRouting:
         cls.source = _read_server_source()
 
     def test_fetch_wrapped_with_valueerror_catch(self):
-        """改动 5：fetch() 调用应包裹在 try-except ValueError 中"""
-        fetch_calls = re.findall(
-            r'try:\s+fetch_result = db_env\.database\.',
-            self.source,
-        )
-        assert len(fetch_calls) >= 1, \
-            "至少一处 fetch() 调用应包裹在 try-except ValueError 中"
+        """改动 5：SQL 执行应包裹在 try-except ValueError 中（收口在局部帮助函数 _fetch_sql）"""
+        assert "async def _fetch_sql(" in self.source, \
+            "应存在局部异步帮助函数 _fetch_sql"
+        assert "except ValueError as e:" in self.source and "return False, str(e)" in self.source, \
+            "SQL 执行应被 try-except ValueError 包裹并返回 (False, str(e))"
 
     def test_valueerror_caught_in_fix_loop(self):
-        """fix loop 中的 fetch() 也应包裹 ValueError"""
-        # fix loop 中的 repaired_sql fetch 被 try 包裹
-        fix_try = re.findall(
-            r'try:\s+fetch_result = db_env\.database\.fetch\(repaired_sql\)',
-            self.source,
-        )
-        assert len(fix_try) >= 1, \
-            "fix loop 中的 fetch() 也应包裹 try-except ValueError"
+        """fix loop 中的 repaired_sql 与首次执行共用同一 ValueError 保护路径"""
+        assert "fetch_result = await _fetch_sql(sql_query)" in self.source, \
+            "首次 SQL 执行应通过 _fetch_sql"
+        assert "fetch_result = await _fetch_sql(repaired_sql)" in self.source, \
+            "fix loop 中的 repaired_sql 应通过 _fetch_sql"
 
     def test_except_valueerror_block_exists(self):
         """独立的 except ValueError 分支存在"""

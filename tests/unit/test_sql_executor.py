@@ -8,11 +8,13 @@
 """
 
 import asyncio
+import logging
 import time
 import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
+import sqlalchemy  # noqa: F401  # 预热延迟导入，避免并发计时用例首次执行计入导入耗时
 
 from xiyan_mcp_server.runtime import Deadline, DeadlineExceeded
 from xiyan_mcp_server.utils.sql_executor import (
@@ -28,25 +30,49 @@ from xiyan_mcp_server.utils.sql_executor import (
 # 辅助：模拟慢 SQL 的 engine
 # ═══════════════════════════════════════════════════════════
 
-def make_slow_engine(delay: float = 0.3):
-    """创建一个模拟的 engine，execute 时 sleep delay 秒"""
+def configure_fetchmany(cursor, rows, columns=("col1", "col2")):
+    """让 mock cursor 通过 fetchmany 分批返回 rows，返回每批请求行数列表"""
+    cursor.keys.return_value = list(columns)
+    remaining = list(rows)
+    batch_sizes = []
+
+    def fetchmany(size):
+        nonlocal remaining
+        batch_sizes.append(size)
+        chunk, remaining = remaining[:size], remaining[size:]
+        return chunk
+
+    cursor.fetchmany.side_effect = fetchmany
+    return batch_sizes
+
+
+def make_fetch_engine(rows, columns=("id",)):
+    """构造支持 fetchmany 分批读取的 mock engine，返回 (engine, cursor, batch_sizes)"""
     engine = MagicMock()
     conn = MagicMock()
     cursor = MagicMock()
-    cursor.keys.return_value = ["col1", "col2"]
-    cursor.fetchall.return_value = [(1, "a"), (2, "b")]
+    batch_sizes = configure_fetchmany(cursor, rows, columns)
     conn.execute.return_value = cursor
+    conn.connection.dbapi_connection = MagicMock()
+    engine.connect.return_value = conn
+    engine.dialect.name = "postgresql"
+    return engine, cursor, batch_sizes
+
+
+def make_slow_engine(delay: float = 0.3):
+    """创建一个模拟的 engine，execute 时 sleep delay 秒（每次返回独立 cursor）"""
+    engine = MagicMock()
+    conn = MagicMock()
     conn.__enter__ = MagicMock(return_value=conn)
     conn.__exit__ = MagicMock(return_value=False)
     conn.connection.dbapi_connection = MagicMock()
     engine.connect.return_value = conn
     engine.dialect.name = "postgresql"
 
-    # 让 execute 实际 sleep
-    original_execute = conn.execute
-
     def slow_execute(*args, **kwargs):
         time.sleep(delay)
+        cursor = MagicMock()
+        configure_fetchmany(cursor, [(1, "a"), (2, "b")])
         return cursor
 
     conn.execute = slow_execute
@@ -57,15 +83,14 @@ def make_blocking_engine(block_event: threading.Event):
     """创建一个阻塞的 engine，直到 block_event 被 set"""
     engine = MagicMock()
     conn = MagicMock()
-    cursor = MagicMock()
-    cursor.keys.return_value = ["col1"]
-    cursor.fetchall.return_value = [(1,)]
     conn.connection.dbapi_connection = MagicMock()
     engine.connect.return_value = conn
     engine.dialect.name = "postgresql"
 
     def blocking_execute(*args, **kwargs):
         block_event.wait(timeout=30)
+        cursor = MagicMock()
+        configure_fetchmany(cursor, [(1,)], ["col1"])
         return cursor
 
     conn.execute = blocking_execute
@@ -257,19 +282,84 @@ class TestMaxRows:
         """结果超过 max_rows 时被截断"""
         manager = SqlExecutionManager(sql_concurrency=4, query_timeout_seconds=10)
 
-        engine = MagicMock()
-        conn = MagicMock()
-        cursor = MagicMock()
-        cursor.keys.return_value = ["id"]
-        cursor.fetchall.return_value = [(i,) for i in range(100)]
-        conn.execute.return_value = cursor
-        conn.connection.dbapi_connection = MagicMock()
-        engine.connect.return_value = conn
-        engine.dialect.name = "postgresql"
-
+        engine, _, _ = make_fetch_engine([(i,) for i in range(100)], ["id"])
         deadline = Deadline.after(10)
         result = await manager.execute_async(engine, "SELECT id FROM t;", deadline=deadline, max_rows=10)
 
         assert result.row_count == 10
         assert len(result.records) == 10
+        await manager.shutdown()
+
+
+class TestFetchMany:
+    """fetchmany 分批读取与截断行为"""
+
+    @pytest.mark.asyncio
+    async def test_batches_read_in_chunks_and_result_within_max_rows(self):
+        """分批读取（每批不超过 1000 行），结果不超过 max_rows，不调用 fetchall"""
+        manager = SqlExecutionManager(sql_concurrency=4, query_timeout_seconds=10)
+        engine, cursor, batch_sizes = make_fetch_engine(
+            [(i,) for i in range(5000)], ["id"]
+        )
+
+        result = await manager.execute_async(
+            engine, "SELECT id FROM t;", deadline=Deadline.after(10), max_rows=2500
+        )
+
+        assert result.columns == ["id"]
+        assert result.row_count == 2500
+        assert len(result.records) == 2500
+        assert result.records[0] == (0,)
+        assert result.records[-1] == (2499,)
+        assert all(size <= 1000 for size in batch_sizes)
+        assert batch_sizes == [1000, 1000, 501]
+        cursor.fetchall.assert_not_called()
+        await manager.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_truncation_logs_warning(self, caplog):
+        """超出上限时打 warning 日志"""
+        manager = SqlExecutionManager(sql_concurrency=4, query_timeout_seconds=10)
+        engine, _, _ = make_fetch_engine([(i,) for i in range(100)], ["id"])
+
+        with caplog.at_level(logging.WARNING, logger="xiyan_mcp_server.sql_executor"):
+            result = await manager.execute_async(
+                engine, "SELECT id FROM t;", deadline=Deadline.after(10), max_rows=10
+            )
+
+        assert result.row_count == 10
+        assert "查询结果超过 10 行，已截断。" in caplog.text
+        await manager.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_exact_max_rows_not_truncated(self, caplog):
+        """结果恰好等于 max_rows 行时不报截断"""
+        manager = SqlExecutionManager(sql_concurrency=4, query_timeout_seconds=10)
+        engine, _, _ = make_fetch_engine([(i,) for i in range(10)], ["id"])
+
+        with caplog.at_level(logging.WARNING, logger="xiyan_mcp_server.sql_executor"):
+            result = await manager.execute_async(
+                engine, "SELECT id FROM t;", deadline=Deadline.after(10), max_rows=10
+            )
+
+        assert result.row_count == 10
+        assert len(result.records) == 10
+        assert "已截断" not in caplog.text
+        await manager.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_empty_result(self, caplog):
+        """结果为空时正常返回，不报截断"""
+        manager = SqlExecutionManager(sql_concurrency=4, query_timeout_seconds=10)
+        engine, _, _ = make_fetch_engine([], ["id"])
+
+        with caplog.at_level(logging.WARNING, logger="xiyan_mcp_server.sql_executor"):
+            result = await manager.execute_async(
+                engine, "SELECT id FROM t;", deadline=Deadline.after(10), max_rows=10
+            )
+
+        assert result.columns == ["id"]
+        assert result.records == []
+        assert result.row_count == 0
+        assert "已截断" not in caplog.text
         await manager.shutdown()

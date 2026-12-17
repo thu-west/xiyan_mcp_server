@@ -1,10 +1,14 @@
 """db_source.py 单元测试（P0-GAP-09）"""
 
+import logging
 import os
+import subprocess
+import sys
 import pytest
 from unittest.mock import patch
 from sqlalchemy import text
 
+from xiyan_mcp_server.utils import db_source
 from xiyan_mcp_server.utils.db_source import validate_sql_query
 from xiyan_mcp_server.utils.db_mschema import MSchema
 
@@ -93,3 +97,44 @@ class TestValidateSqlQuery:
     def test_skip_validation_env_true(self, monkeypatch):
         monkeypatch.setenv("SKIP_SQL_VALIDATION", "true")
         validate_sql_query("DROP TABLE t")
+
+
+class TestSkipSqlValidationWarning:
+    """SKIP_SQL_VALIDATION 开启时每进程只告警一次"""
+
+    @pytest.fixture(autouse=True)
+    def _reset_skip_state(self, monkeypatch):
+        monkeypatch.setattr(db_source, "_skip_validation_warned", False)
+        monkeypatch.delenv("SKIP_SQL_VALIDATION", raising=False)
+
+    def test_warns_once_when_skip_enabled(self, monkeypatch, caplog):
+        monkeypatch.setenv("SKIP_SQL_VALIDATION", "1")
+        with caplog.at_level(logging.WARNING, logger="xiyan_mcp_server.db_source"):
+            validate_sql_query("DROP TABLE t")
+            validate_sql_query("DROP TABLE t2")
+        records = [
+            r for r in caplog.records
+            if r.name == "xiyan_mcp_server.db_source" and "SKIP_SQL_VALIDATION" in r.getMessage()
+        ]
+        assert len(records) == 1
+        assert "仅允许在测试或调试时使用" in records[0].getMessage()
+
+    def test_no_warning_when_skip_disabled(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="xiyan_mcp_server.db_source"):
+            validate_sql_query("SELECT * FROM t")
+        assert not [r for r in caplog.records if "SKIP_SQL_VALIDATION" in r.getMessage()]
+
+    def test_import_warns_when_env_enabled_at_import(self):
+        code = (
+            "import logging;"
+            "logging.basicConfig(level=logging.WARNING);"
+            "import xiyan_mcp_server.utils.db_source"
+        )
+        env = os.environ.copy()
+        env["SKIP_SQL_VALIDATION"] = "1"
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            check=False, capture_output=True, text=True, env=env, timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.count("SKIP_SQL_VALIDATION") == 1
