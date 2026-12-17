@@ -1,7 +1,6 @@
 """stage2_filter.py 单元测试（P2-GAP-14）"""
 
 import inspect
-import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -189,9 +188,9 @@ class TestFilterModelCall:
         assert kwargs["extra_body"] == {
             "chat_template_kwargs": {"enable_thinking": False}
         }
-        # 请求级超时取配置 timeout 与 deadline 剩余时间的较小值
-        assert kwargs["timeout"] <= min(f.timeout, remaining_before)
-        assert kwargs["timeout"] > 0
+        # 配置 timeout 原样交给网关作为上限，由网关在拿到槽位后再与 deadline 剩余时间取较小值
+        assert kwargs["timeout"] == f.timeout
+        assert remaining_before > 0
         messages = kwargs["messages"]
         assert len(messages) == 1
         assert messages[0]["role"] == "user"
@@ -307,8 +306,8 @@ class TestFilterModelCall:
         assert sem.exited == 1
 
     @pytest.mark.asyncio
-    async def test_gateway_deadline_exceeded_wrapped(self, monkeypatch, caplog):
-        """网关抛出 DeadlineExceeded 时包装为 Stage2FilterError"""
+    async def test_gateway_deadline_exceeded_propagates(self, monkeypatch):
+        """网关抛出 DeadlineExceeded 时原样抛出，由入口按超时处理，不包装成可退回的精筛失败"""
         f = self._make_filter()
         gateway = MagicMock()
         gateway.chat_completion = AsyncMock(
@@ -316,16 +315,10 @@ class TestFilterModelCall:
         )
         monkeypatch.setattr(stage2_filter_module, "get_llm_gateway", lambda: gateway)
 
-        with caplog.at_level(logging.ERROR):
-            with pytest.raises(Stage2FilterError, match="DeadlineExceeded") as exc:
-                await f.filter(
-                    "q", self.CANDIDATES, top_m=2, deadline=Deadline.after(30)
-                )
-
-        assert isinstance(exc.value.__cause__, DeadlineExceeded)
-        assert "Stage2 模型调用失败" in caplog.text
-        assert "Stage2 失败时 prompt 前 200 字符" in caplog.text
-        assert "Stage2 失败时 prompt 末 200 字符" in caplog.text
+        with pytest.raises(DeadlineExceeded):
+            await f.filter(
+                "q", self.CANDIDATES, top_m=2, deadline=Deadline.after(30)
+            )
 
     @pytest.mark.asyncio
     async def test_gateway_generic_error_wrapped(self, monkeypatch):

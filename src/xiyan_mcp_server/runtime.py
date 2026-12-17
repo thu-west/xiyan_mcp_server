@@ -19,6 +19,10 @@ logger = logging.getLogger("xiyan_mcp_server.runtime")
 # Deadline：绝对截止时间传播
 # ═══════════════════════════════════════════════════════════
 
+# 单次查询最多返回的行数（runtime.max_result_rows 的默认值，也是各 fetch 接口的默认上限）
+DEFAULT_MAX_RESULT_ROWS = 50000
+
+
 class DeadlineExceeded(Exception):
     """请求处理超时"""
     pass
@@ -120,15 +124,21 @@ class DatabasePoolConfig:
     query_timeout_seconds: float = 60
     metadata_reserved_connections: int = 2
 
-    def validate(self) -> None:
-        """启动时校验连接池容量是否满足并发需求"""
-        required = 4 + self.metadata_reserved_connections  # sql_concurrency + reserved
+    def validate(self, sql_concurrency: int = ConcurrencyConfig.sql) -> None:
+        """启动时校验连接池容量是否满足并发需求
+
+        Args:
+            sql_concurrency: 实际的 SQL 并发数（RuntimeConfig 传入 concurrency.sql），
+                单独调用时默认取 ConcurrencyConfig 的默认值
+        """
+        required = sql_concurrency + self.metadata_reserved_connections
         available = self.pool_size + self.max_overflow
         if available < required:
             raise ValueError(
-                f"连接池容量不足: pool_size({self.pool_size}) + max_overflow({self.max_overflow}) "
-                f"= {available} < sql_concurrency(4) + metadata_reserved({self.metadata_reserved_connections}) "
-                f"= {required}"
+                f"连接池容量不足: pool_size({self.pool_size}) + "
+                f"max_overflow({self.max_overflow}) = {available} < "
+                f"concurrency.sql({sql_concurrency}) + "
+                f"metadata_reserved({self.metadata_reserved_connections}) = {required}"
             )
 
 
@@ -172,7 +182,7 @@ class RuntimeConfig:
     admission_wait_seconds: float = 5
     get_data_deadline_seconds: float = 180
     hdfs_deadline_seconds: float = 300
-    max_result_rows: int = 50000
+    max_result_rows: int = DEFAULT_MAX_RESULT_ROWS
 
     concurrency: ConcurrencyConfig = field(default_factory=ConcurrencyConfig)
     database: DatabasePoolConfig = field(default_factory=DatabasePoolConfig)
@@ -196,17 +206,8 @@ class RuntimeConfig:
             raise ValueError("runtime.hdfs_deadline_seconds 必须 > 0")
         if self.max_result_rows <= 0:
             raise ValueError("runtime.max_result_rows 必须 > 0")
-        self.database.validate()
         # 交叉校验：连接池容量需满足实际 SQL 并发 + 元数据保留
-        required = self.concurrency.sql + self.database.metadata_reserved_connections
-        available = self.database.pool_size + self.database.max_overflow
-        if available < required:
-            raise ValueError(
-                f"连接池容量不足: pool_size({self.database.pool_size}) + "
-                f"max_overflow({self.database.max_overflow}) = {available} < "
-                f"concurrency.sql({self.concurrency.sql}) + "
-                f"metadata_reserved({self.database.metadata_reserved_connections}) = {required}"
-            )
+        self.database.validate(sql_concurrency=self.concurrency.sql)
 
     @classmethod
     def from_dict(cls, cfg: dict) -> "RuntimeConfig":
@@ -226,7 +227,7 @@ class RuntimeConfig:
             admission_wait_seconds=float(runtime.get("admission_wait_seconds", 5)),
             get_data_deadline_seconds=float(runtime.get("get_data_deadline_seconds", 180)),
             hdfs_deadline_seconds=float(runtime.get("hdfs_deadline_seconds", 300)),
-            max_result_rows=int(runtime.get("max_result_rows", 50000)),
+            max_result_rows=int(runtime.get("max_result_rows", DEFAULT_MAX_RESULT_ROWS)),
             concurrency=ConcurrencyConfig(
                 llm=int(concurrency.get("llm", 2)),
                 schema_metadata=int(concurrency.get("schema_metadata", 2)),

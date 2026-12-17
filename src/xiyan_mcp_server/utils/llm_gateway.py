@@ -151,7 +151,8 @@ class AsyncLLMGateway:
             group: 显式分组名（可选，默认用 base_url）
             temperature: 采样温度
             api_version: Azure API 版本（可选）
-            **kwargs: 传递给 chat.completions.create 的额外参数
+            **kwargs: 传递给 chat.completions.create 的额外参数；其中 timeout 视为上限，
+                实际超时取它与拿到槽位时 deadline 剩余时间的较小值
 
         Returns:
             Completion 响应对象
@@ -177,13 +178,16 @@ class AsyncLLMGateway:
             if remaining <= 0:
                 raise DeadlineExceeded("请求处理超时")
 
-            # 设置请求级超时
+            # 请求级超时在拿到槽位之后计算：调用方传入的 timeout 只作为上限，
+            # 实际取它与 deadline 剩余时间的较小值，排队耗时不会让超时越过 deadline
+            caller_timeout = kwargs.pop("timeout", None)
+            timeout = remaining if caller_timeout is None else min(caller_timeout, remaining)
             create_kwargs = {
                 "model": model,
                 "messages": messages,
                 "temperature": temperature,
-                "timeout": remaining,
                 **kwargs,
+                "timeout": timeout,
             }
 
             try:

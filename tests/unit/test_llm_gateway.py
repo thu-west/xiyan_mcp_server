@@ -218,6 +218,54 @@ class TestAsyncLLMGateway:
         await gateway.close()
 
     @pytest.mark.asyncio
+    async def test_caller_timeout_capped_by_remaining_after_queueing(self):
+        """排队拿槽位耗费的时间计入 deadline：调用方 timeout 大于剩余时间时取剩余时间"""
+        gateway = AsyncLLMGateway(default_group_concurrency=1)
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["timeout"])
+            await asyncio.sleep(0.3)
+            return MagicMock()
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = create
+        gateway._get_or_create_client = lambda *a, **kw: mock_client
+
+        deadline = Deadline.after(2.0)
+        call = dict(base_url="http://x/v1", api_key="k", model="m",
+                    messages=[], deadline=deadline, timeout=120)
+        await asyncio.gather(gateway.chat_completion(**call), gateway.chat_completion(**call))
+
+        assert len(seen) == 2
+        assert max(seen) <= 2.0
+        # 第二个请求排队约 0.3s，拿到槽位时剩余时间已经变少
+        assert min(seen) <= 1.75
+
+    @pytest.mark.asyncio
+    async def test_caller_timeout_used_when_smaller_than_remaining(self):
+        gateway = AsyncLLMGateway(default_group_concurrency=2)
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(return_value=MagicMock())
+        gateway._get_or_create_client = lambda *a, **kw: mock_client
+
+        await gateway.chat_completion(base_url="http://x/v1", api_key="k", model="m",
+                                      messages=[], deadline=Deadline.after(60), timeout=5)
+        assert mock_client.chat.completions.create.await_args.kwargs["timeout"] == 5
+
+    @pytest.mark.asyncio
+    async def test_no_caller_timeout_uses_remaining(self):
+        gateway = AsyncLLMGateway(default_group_concurrency=2)
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(return_value=MagicMock())
+        gateway._get_or_create_client = lambda *a, **kw: mock_client
+
+        await gateway.chat_completion(base_url="http://x/v1", api_key="k", model="m",
+                                      messages=[], deadline=Deadline.after(30))
+        timeout = mock_client.chat.completions.create.await_args.kwargs["timeout"]
+        assert 29 < timeout <= 30
+
+    @pytest.mark.asyncio
     async def test_closed_gateway_raises(self):
         """关闭后的 gateway 拒绝新请求"""
         gateway = AsyncLLMGateway()

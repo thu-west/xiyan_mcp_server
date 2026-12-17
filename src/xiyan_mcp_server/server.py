@@ -1398,6 +1398,9 @@ async def call_xiyan(
             env = DataBaseEnv(db_source)
             env.mschema_str = sub_schema  # 覆盖为精简 Schema
 
+        except DeadlineExceeded:
+            # deadline 已到期时退回也来不及生成 SQL，直接交给入口按超时处理
+            raise
         except Exception as e:
             env = _make_fallback_env(db_source, f"Schema 过滤失败: {e}")
     else:
@@ -1808,6 +1811,8 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                     system_prefix=global_system_prefix,
                     deadline=deadline,
                 )
+            except DeadlineExceeded:
+                raise
             except Exception as e:
                 logger.warning(f"Schema 过滤失败: {e}")
                 return None
@@ -1831,6 +1836,8 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                     system_prefix=global_system_prefix,
                     deadline=deadline,
                 )
+            except DeadlineExceeded:
+                raise
             except Exception as e:
                 logger.warning(f"Schema 过滤失败: {e}")
 
