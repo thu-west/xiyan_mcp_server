@@ -16,6 +16,7 @@ from xiyan_mcp_server.runtime import (
     ServiceError,
     error_response,
     RuntimeConfig,
+    ConcurrencyConfig,
     DatabasePoolConfig,
     RequestAdmission,
     RuntimeController,
@@ -173,6 +174,27 @@ class TestRuntimeConfig:
         db = DatabasePoolConfig(pool_size=3, max_overflow=0)
         with pytest.raises(ValueError, match="连接池容量不足"):
             db.validate()
+
+    def test_small_sql_concurrency_allows_small_pool(self):
+        """concurrency.sql 调小后，连接池按实际并发校验，不再按写死的 4 误报"""
+        cfg = RuntimeConfig(
+            concurrency=ConcurrencyConfig(sql=2),
+            database=DatabasePoolConfig(pool_size=4, max_overflow=0),
+        )
+        cfg.validate()  # 4 >= 2 + 2
+
+    def test_large_sql_concurrency_requires_bigger_pool(self):
+        cfg = RuntimeConfig(
+            concurrency=ConcurrencyConfig(sql=8),
+            database=DatabasePoolConfig(pool_size=6, max_overflow=2),
+        )
+        with pytest.raises(ValueError, match=r"concurrency.sql\(8\)"):
+            cfg.validate()  # 8 < 8 + 2
+
+    def test_database_pool_validation_uses_given_concurrency(self):
+        DatabasePoolConfig(pool_size=3, max_overflow=0).validate(sql_concurrency=1)
+        with pytest.raises(ValueError, match="连接池容量不足"):
+            DatabasePoolConfig(pool_size=3, max_overflow=0).validate(sql_concurrency=2)
 
 
 # ═══════════════════════════════════════════════════════════

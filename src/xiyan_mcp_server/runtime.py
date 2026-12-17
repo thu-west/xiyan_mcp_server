@@ -120,15 +120,21 @@ class DatabasePoolConfig:
     query_timeout_seconds: float = 60
     metadata_reserved_connections: int = 2
 
-    def validate(self) -> None:
-        """启动时校验连接池容量是否满足并发需求"""
-        required = 4 + self.metadata_reserved_connections  # sql_concurrency + reserved
+    def validate(self, sql_concurrency: int = ConcurrencyConfig.sql) -> None:
+        """启动时校验连接池容量是否满足并发需求
+
+        Args:
+            sql_concurrency: 实际的 SQL 并发数（RuntimeConfig 传入 concurrency.sql），
+                单独调用时默认取 ConcurrencyConfig 的默认值
+        """
+        required = sql_concurrency + self.metadata_reserved_connections
         available = self.pool_size + self.max_overflow
         if available < required:
             raise ValueError(
-                f"连接池容量不足: pool_size({self.pool_size}) + max_overflow({self.max_overflow}) "
-                f"= {available} < sql_concurrency(4) + metadata_reserved({self.metadata_reserved_connections}) "
-                f"= {required}"
+                f"连接池容量不足: pool_size({self.pool_size}) + "
+                f"max_overflow({self.max_overflow}) = {available} < "
+                f"concurrency.sql({sql_concurrency}) + "
+                f"metadata_reserved({self.metadata_reserved_connections}) = {required}"
             )
 
 
@@ -196,17 +202,8 @@ class RuntimeConfig:
             raise ValueError("runtime.hdfs_deadline_seconds 必须 > 0")
         if self.max_result_rows <= 0:
             raise ValueError("runtime.max_result_rows 必须 > 0")
-        self.database.validate()
         # 交叉校验：连接池容量需满足实际 SQL 并发 + 元数据保留
-        required = self.concurrency.sql + self.database.metadata_reserved_connections
-        available = self.database.pool_size + self.database.max_overflow
-        if available < required:
-            raise ValueError(
-                f"连接池容量不足: pool_size({self.database.pool_size}) + "
-                f"max_overflow({self.database.max_overflow}) = {available} < "
-                f"concurrency.sql({self.concurrency.sql}) + "
-                f"metadata_reserved({self.database.metadata_reserved_connections}) = {required}"
-            )
+        self.database.validate(sql_concurrency=self.concurrency.sql)
 
     @classmethod
     def from_dict(cls, cfg: dict) -> "RuntimeConfig":
