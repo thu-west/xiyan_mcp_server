@@ -7,10 +7,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from xiyan_mcp_server.runtime import Deadline
-from xiyan_mcp_server.server import (
-    _MAX_RESULT_ROWS,
-    sql_gen_and_execute,
-)
+from xiyan_mcp_server.config import MAX_RESULT_ROWS as _MAX_RESULT_ROWS
+from xiyan_mcp_server.server import sql_gen_and_execute
 
 
 SQL = "SELECT id FROM t LIMIT 10"

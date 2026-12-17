@@ -7,6 +7,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from xiyan_mcp_server import server
+from xiyan_mcp_server import config, schema_env, state
 
 
 class _FakeController:
@@ -54,10 +55,10 @@ def fake_runtime(monkeypatch):
     monkeypatch.setattr(server, "init_sql_manager", _init_sql_manager)
     monkeypatch.setattr(server, "init_llm_gateway", _init_llm_gateway)
     monkeypatch.setattr(server, "init_async_tracker", _init_async_tracker)
-    monkeypatch.setattr(server, "hdfs_enabled", False)
-    monkeypatch.setattr(server, "schema_filter_enabled", False)
+    monkeypatch.setattr(config, "hdfs_enabled", False)
+    monkeypatch.setattr(schema_env, "schema_filter_enabled", False)
     monkeypatch.setattr(server, "_lifespan_initialized", False)
-    monkeypatch.setattr(server, "_runtime_controller", None)
+    monkeypatch.setattr(state, "runtime_controller", None)
     monkeypatch.setattr(server, "_runtime_init_error", None)
     monkeypatch.setattr(server, "_runtime_init_lock", None)
     monkeypatch.setattr(server, "_runtime_init_lock_loop", None)
@@ -75,7 +76,7 @@ async def test_concurrent_sessions_initialize_only_once(fake_runtime):
     assert fake_runtime == {"sql": 1, "gateway": 1, "tracker": 1}
     assert _FakeController.instances == 1
     assert server._lifespan_initialized is True
-    assert server._runtime_controller.is_ready is True
+    assert state.runtime_controller.is_ready is True
 
 
 async def test_failed_init_is_recorded_and_retried(fake_runtime, monkeypatch):
@@ -87,7 +88,7 @@ async def test_failed_init_is_recorded_and_retried(fake_runtime, monkeypatch):
         await server._ensure_runtime_initialized()
     assert server._lifespan_initialized is False
     assert server._runtime_init_error == "gateway down"
-    assert server._runtime_controller.init_error == "gateway down"
+    assert state.runtime_controller.init_error == "gateway down"
 
     # 故障恢复后，下一次调用会重新初始化并清除错误
     monkeypatch.setattr(server, "init_llm_gateway", lambda **kwargs: None)

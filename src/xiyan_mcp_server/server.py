@@ -5,27 +5,22 @@ import logging
 import os
 import re
 import signal
-import sys
 import time
-import threading
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Dict, Optional
 
-import yaml  # 添加yaml库导入
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from mcp.server import FastMCP
 from mcp.types import TextContent
 
+from . import config, schema_env, state
 from .database_env import DataBaseEnv
 from .runtime import (
     Deadline, DeadlineExceeded, ErrorCode, ServiceError,
     RuntimeConfig, RuntimeController, error_response,
 )
-from .utils.db_config import DBConfig
-from .utils.db_source import HITLSQLDatabase, shutdown_sql_executor
-from .utils.db_util import build_pool_config, init_db_conn
 from .utils.file_util import extract_sql_from_qwen
 from .utils.hdfs_util import HDFSUploader, convert_to_parquet_and_upload
 from .utils.llm_util import call_openai_sdk_async
@@ -33,193 +28,19 @@ from .utils.query_tracker import (
     get_query_tracker, classify_error, extract_tables_from_sql,
     extract_relevant_schema, count_available_tables,
 )
-from .utils.sql_executor import init_sql_manager, shutdown_sql_manager
-from .utils.tracker_async import init_async_tracker, shutdown_async_tracker, get_async_tracker
-from .utils.llm_gateway import init_llm_gateway, shutdown_llm_gateway, get_llm_gateway
+from .utils.sql_executor import init_sql_manager
+from .utils.tracker_async import init_async_tracker, get_async_tracker
+from .utils.llm_gateway import init_llm_gateway, get_llm_gateway
 from .utils.hdfs_async import AsyncHDFSUploader
-from .utils.embedding_async import init_async_embedding, shutdown_async_embedding
+from .utils.embedding_async import init_async_embedding
 
+# scripts/run_judge_batch.py 通过 server 导入 create_db_source，保留这个导出
+from .state import create_db_source as create_db_source
 
-def create_db_source(db_engine, dialect: str, db_name: str = '', system_prefix: str = ''):
-    """根据方言创建合适的数据源"""
-    if dialect.lower() in ('greptimedb', 'greptimedb_mysql'):
-        from .utils.greptimedb_source import GreptimeDBSource
-        return GreptimeDBSource(db_engine, db_name=db_name, system_prefix=system_prefix)
-    else:
-        return HITLSQLDatabase(db_engine)
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-)
 logger = logging.getLogger("xiyan_mcp_server")
 
-
-# 优雅关闭机制（由 RuntimeController 统一管理，保留兼容标志）
-_shutting_down = False
-_shutdown_lock = threading.Lock()
-
-# 全局 RuntimeController（在 lifespan 中初始化）
-_runtime_controller: Optional[RuntimeController] = None
-
-# 全局 Async HDFS 上传器（在 lifespan 中初始化）
-_async_hdfs_uploader: Optional[AsyncHDFSUploader] = None
-
-
-def get_runtime_controller() -> Optional[RuntimeController]:
-    """获取全局 RuntimeController"""
-    return _runtime_controller
-
-
-def is_shutting_down():
-    """检查服务器是否正在关闭"""
-    rc = _runtime_controller
-    if rc is not None:
-        return rc.admission.is_draining
-    with _shutdown_lock:
-        return _shutting_down
-
-
-def signal_handler(sig, frame):
-    """
-    处理退出信号（兼容旧路径，新路径由 lifespan 管理）
-
-    当 RuntimeController 存在时，仅设置 draining 标志，
-    实际关闭由 FastMCP lifespan 和 Uvicorn 管理。
-    """
-    global _shutting_down
-
-    rc = _runtime_controller
-    if rc is not None:
-        # 新路径：标记 draining，然后退出（触发 lifespan 关闭流程）
-        rc.admission.start_draining()
-        logger.info(f"收到信号 {sig}，已标记 draining，等待 lifespan 关闭...")
-        sys.exit(0)
-
-    # 旧路径兼容（无 RuntimeController 时）
-    with _shutdown_lock:
-        if _shutting_down:
-            return
-        _shutting_down = True
-
-    logger.info(f"收到信号 {sig}，开始优雅关闭服务器...")
-    sys.exit(0)
-
-
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
-
-
-def _expand_env_vars(obj):
-    """
-    递归展开配置中的环境变量
-
-    支持格式：
-    - ${VAR} - 必需的环境变量
-    - ${VAR:-default} - 带默认值的环境变量
-    """
-    import re
-
-    if isinstance(obj, dict):
-        return {k: _expand_env_vars(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [_expand_env_vars(item) for item in obj]
-    elif isinstance(obj, str):
-        # 匹配 ${VAR} 或 ${VAR:-default} 格式
-        pattern = r'\$\{([^:}]+)(?::-([^}]*))?\}'
-
-        def replace_env_var(match):
-            var_name = match.group(1)
-            default_value = match.group(2) if match.group(2) is not None else ""
-            return os.environ.get(var_name, default_value)
-
-        return re.sub(pattern, replace_env_var, obj)
-    else:
-        return obj
-
-def get_yml_config():
-    config_path = os.getenv(
-        "YML", os.path.join(os.path.dirname(__file__), "config.yml")
-    )
-    logger.info(f"Loading configuration from {config_path}")
-    try:
-        with open(config_path, "r", encoding="utf-8") as file:
-            config = yaml.safe_load(file)
-        # 展开环境变量
-        config = _expand_env_vars(config)
-        return config
-    except FileNotFoundError:
-        logger.error(f"Configuration file {config_path} not found.")
-        raise
-    except yaml.YAMLError as exc:
-        logger.error(f"Error parsing configuration file {config_path}: {exc}")
-        raise
-
-
-def validate_config(config: dict) -> None:
-    """验证配置文件的必需字段
-
-    Args:
-        config: 配置字典
-
-    Raises:
-        ValueError: 当缺少必需字段时
-    """
-    # 定义 SQLite 以外的数据库所需的必需字段
-    db_required_fields = ["dialect", "host", "port", "user", "password", "database"]
-
-    # 检查 model section
-    if "model" not in config:
-        raise ValueError("配置文件缺少必需的 section: [model]")
-
-    model_config = config["model"]
-    for field in ["name", "key", "url"]:
-        if field not in model_config or model_config[field] is None:
-            raise ValueError(f"配置文件 [model] 缺少必需字段: {field}")
-
-    # 检查 database section（SQLite 除外）
-    if "database" not in config:
-        raise ValueError("配置文件缺少必需的 section: [database]")
-
-    db_config = config["database"]
-    dialect = db_config.get("dialect", "").lower()
-
-    # SQLite 只需要 dialect 字段
-    if dialect != "sqlite":
-        for field in db_required_fields:
-            if field not in db_config or db_config[field] is None:
-                raise ValueError(f"配置文件 [database] 缺少必需字段: {field}")
-
-
-def get_xiyan_config(db_config):
-    dialect = db_config.get("dialect", "mysql")
-
-    if dialect.lower() == "sqlite":
-        xiyan_db_config = DBConfig(
-            dialect=dialect,
-            db_path=db_config.get("db_path"),
-        )
-    else:
-        xiyan_db_config = DBConfig(
-            dialect=dialect,
-            db_name=db_config["database"],
-            user_name=db_config["user"],
-            db_pwd=db_config["password"],
-            db_host=db_config["host"],
-            port=db_config["port"],
-        )
-    return xiyan_db_config
-
-
-global_config = get_yml_config()
-validate_config(global_config)
-mcp_config = global_config.get("mcp", {})
-model_config = global_config["model"]
-global_db_config = global_config["database"]
-global_system_prefix = global_db_config.get("system", "")
-global_xiyan_db_config = get_xiyan_config(global_db_config)
-dialect = global_db_config.get("dialect", "mysql")
+signal.signal(signal.SIGINT, state.signal_handler)
+signal.signal(signal.SIGTERM, state.signal_handler)
 
 # ── 主 LLM 并发限流 ──
 # 同步 OpenAI 客户端调 vLLM 时阻塞线程，包到 run_in_executor 后用 Semaphore
@@ -227,318 +48,6 @@ dialect = global_db_config.get("dialect", "mysql")
 # 默认 2：既能拆掉"两个 batch 排队"的瓶颈，又不压爆 vLLM KV cache；
 # 如需更高吞吐，可按 vLLM 显存余量上调。
 _LLM_SEM = asyncio.Semaphore(2)
-# ── 查询结果最大行数（同时作用于 get_data 与 HDFS 导出）──
-_STARTUP_RUNTIME_CONFIG = RuntimeConfig.from_dict(global_config)
-_MAX_RESULT_ROWS = _STARTUP_RUNTIME_CONFIG.max_result_rows
-# ── 数据库连接池参数（来自 config.yml 的 database_pool 段）──
-_DB_POOL_CONFIG = build_pool_config(
-    pool_size=_STARTUP_RUNTIME_CONFIG.database.pool_size,
-    max_overflow=_STARTUP_RUNTIME_CONFIG.database.max_overflow,
-    pool_timeout=_STARTUP_RUNTIME_CONFIG.database.pool_timeout_seconds,
-)
-# 规范化 dialect 作为 URL scheme（下划线不允许在 URL scheme 中）
-dialect_scheme = dialect.replace("_", "-")
-
-# 全局数据库引擎单例（避免连接池泄漏）
-_db_engine = None
-_db_engine_lock = threading.Lock()  # 立即初始化，避免竞态条件
-
-def get_db_engine():
-    """获取全局数据库引擎单例，避免每次请求创建新引擎导致连接池泄漏"""
-    global _db_engine
-    if _db_engine is None:
-        with _db_engine_lock:
-            # Double-check locking
-            if _db_engine is None:
-                _db_engine = init_db_conn(global_xiyan_db_config, pool_config=_DB_POOL_CONFIG)
-                logger.info("全局数据库引擎已初始化")
-    return _db_engine
-
-# 全局 db_source 单例（避免每个请求重复创建数据源对象）
-_db_source = None
-_db_source_lock = threading.Lock()
-
-
-def get_db_source():
-    """获取全局数据源单例（线程安全）
-
-    共享同一个 db_source 对象，底层的 SQLAlchemy Engine 连接池已共享，
-    同时避免 HITLSQLDatabase/GreptimeDBSource 的重复初始化开销
-    （如 MetaData reflect、表列表加载等）。
-    """
-    global _db_source
-    if _db_source is None:
-        with _db_source_lock:
-            if _db_source is None:
-                _db_source = create_db_source(
-                    get_db_engine(), dialect,
-                    global_db_config.get("database", ""),
-                    system_prefix=global_system_prefix
-                )
-                logger.info("全局 db_source 已初始化")
-    return _db_source
-
-# Schema 过滤配置
-schema_filter_config = global_config.get("schema_filter", {})
-schema_filter_enabled = schema_filter_config.get("enabled", False)
-table_list_path = schema_filter_config.get("table_list", None)  # 可选：全量表模式用的表名清单
-
-# 加载 table_list：
-# - schema_filter 未启用时作为“全量表模式”的表名清单（_FULL_TABLE_LIST，与 config.yml 注释一致）；
-# - schema_filter 启用时仅作为检索失败的退回方案（_FALLBACK_TABLE_LIST），避免退回完整 Schema
-#   在表很多时超出模型上下文窗口。
-_FULL_TABLE_LIST = None
-_FALLBACK_TABLE_LIST = None
-if table_list_path:
-    if not os.path.isabs(table_list_path):
-        table_list_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), '..', '..', table_list_path
-        )
-    try:
-        with open(table_list_path) as f:
-            _FALLBACK_TABLE_LIST = [line.strip() for line in f if line.strip()]
-        logger.info(f"Loaded {len(_FALLBACK_TABLE_LIST)} tables from {table_list_path}")
-    except Exception as e:
-        logger.warning(f"Failed to load table list from {table_list_path}: {e}")
-        _FALLBACK_TABLE_LIST = None
-    if not schema_filter_enabled:
-        _FULL_TABLE_LIST = _FALLBACK_TABLE_LIST
-
-def _qualify_table_name(name: str) -> str:
-    """为裸表名添加 schema 前缀（cockroachdb* → cockroach_logs.，已含 '.' → 原样，其它 → cockroach_metrics.）"""
-    if name.startswith("cockroachdb"):
-        return f"cockroach_metrics.{name}"
-    if "." in name:
-        return name
-    return f"cockroach_metrics.{name}"
-
-
-def _build_table_only_mschema(table_names: list, db_name: str = "cockroach") -> str:
-    """构建极简 M-Schema：通用列说明 + 表名列表（无字段详情）"""
-    COLUMN_LEGEND = (
-        "【通用列说明】cockroach_metrics 下的表为 Prometheus 指标格式，列结构高度统一：\n"
-        "- 所有表都有：greptime_timestamp (TIMESTAMP, 采集时间), greptime_value (FLOAT, 指标值),\n"
-        "  instance (STRING, 采集实例), job (STRING, 采集任务名)\n"
-        "- 99.7% 的表有：node_id (STRING, CockroachDB 节点 ID)\n"
-        "- 约 30% 的表额外有：store (STRING, 存储 ID)\n"
-        "- 约 6% 的表额外有：le (FLOAT, 直方图桶上界)\n"
-    )
-    lines = [COLUMN_LEGEND, f"【DB_ID】 {db_name}", "【Schema】"]
-    for t in sorted(table_names):
-        full_name = _qualify_table_name(t)
-        lines.append(f"# Table: {full_name}")
-        lines.append("[")
-        lines.append("]")
-    return "\n".join(lines)
-
-
-
-def _make_fallback_env(db_source, reason: str) -> DataBaseEnv:
-    """Schema 过滤不可用时的退回环境
-
-    配置了 table_list 时使用表名清单模式的精简 M-Schema（与 schema_filter.enabled=false 相同）；
-    否则沿用完整 Schema（原有行为）。
-    """
-    env = DataBaseEnv(db_source)
-    if _FALLBACK_TABLE_LIST:
-        env.mschema_str = _build_table_only_mschema(_FALLBACK_TABLE_LIST)
-        logger.warning(
-            f"{reason}；退回表名清单模式: {len(_FALLBACK_TABLE_LIST)} 张表, "
-            f"{len(env.mschema_str)} 字符"
-        )
-    else:
-        logger.warning(f"{reason}；使用完整 Schema")
-    return env
-
-
-embedding_config = global_config.get("embedding", {})
-redis_config = global_config.get("redis", {})
-
-# HDFS 配置
-hdfs_config = global_config.get("hdfs", {})
-hdfs_enabled = hdfs_config.get("enabled", False)
-
-# 全局 Redis 客户端单例（线程安全）
-_redis_client = None
-_redis_client_lock = threading.Lock()  # 立即初始化，避免竞态条件
-
-def get_redis_client():
-    """获取全局 Redis 客户端单例（线程安全）"""
-    global _redis_client
-    if _redis_client is None:
-        with _redis_client_lock:
-            if _redis_client is None:
-                try:
-                    import redis
-                    _redis_client = redis.Redis(
-                        host=redis_config.get("host", "localhost"),
-                        port=redis_config.get("port", 6379),
-                        password=redis_config.get("password") or None,
-                        decode_responses=False
-                    )
-                    _redis_client.ping()
-                    logger.info("Redis 客户端已初始化")
-                except Exception as e:
-                    logger.error(f"Redis 连接失败: {e}")
-                    raise
-    return _redis_client
-
-# 全局 Embedding 服务单例（线程安全）
-_embedding_service = None
-_embedding_service_lock = threading.Lock()  # 立即初始化，避免竞态条件
-
-def get_embedding_service():
-    """获取全局 Embedding 服务单例（线程安全）"""
-    global _embedding_service
-    if _embedding_service is None:
-        with _embedding_service_lock:
-            if _embedding_service is None:
-                try:
-                    from .utils.embedding_service import EmbeddingService
-                    _embedding_service = EmbeddingService(embedding_config)
-                    logger.info(f"Embedding 模型已加载: {embedding_config.get('model', 'default')}")
-                except Exception as e:
-                    logger.error(f"Embedding 服务初始化失败: {e}")
-                    raise
-    return _embedding_service
-
-# 全局 HDFS 上传器单例（线程安全）
-_hdfs_uploader = None
-_hdfs_uploader_lock = threading.Lock()
-
-def get_hdfs_uploader():
-    """获取全局 HDFS 上传器单例（线程安全）"""
-    global _hdfs_uploader
-    if _hdfs_uploader is None:
-        with _hdfs_uploader_lock:
-            if _hdfs_uploader is None:
-                try:
-                    _hdfs_uploader = HDFSUploader(hdfs_config)
-                    logger.info(f"HDFS 上传器已初始化: {hdfs_config.get('remote_host')}")
-                except Exception as e:
-                    logger.error(f"HDFS 上传器初始化失败: {e}")
-                    raise
-    return _hdfs_uploader
-
-# Schema 检索器配置（延迟初始化）
-# 索引名按 database.system 自动派生：xiyan_schema + "_" + system，实现多工作空间隔离
-_base_index_name = redis_config.get("index_name", "xiyan_schema")
-_workspace_index_name = (
-    f"{_base_index_name}_{global_system_prefix.lower()}"
-    if global_system_prefix else _base_index_name
-)
-_stage2_config = schema_filter_config.get("stage2", {}) or {}
-_retriever_config = {
-    "index_name": _workspace_index_name,
-    "top_k": schema_filter_config.get("top_k", 5),
-    "score_threshold": schema_filter_config.get("score_threshold", 0.6),
-    "stage2": _stage2_config,
-    "knowledge_dir": schema_filter_config.get("knowledge_dir", "json"),
-    "system_prefix": global_system_prefix,
-}
-logger.info(f"Schema 检索器索引名: {_workspace_index_name} (system={global_system_prefix})")
-if _stage2_config.get("enabled"):
-    logger.info(
-        f"二级筛选已启用: model={_stage2_config.get('model_name')}, "
-        f"N={_stage2_config.get('stage1_top_n')}, M={_stage2_config.get('stage2_top_m')}"
-    )
-
-# 初始化 Schema 检索器（如果启用）
-schema_retriever = None
-_schema_retriever_lock = threading.Lock()  # 立即初始化，避免竞态条件
-
-# 初始化 Stage 2 筛选器（如果启用）
-_stage2_filter = None
-_stage2_filter_lock = threading.Lock()
-
-
-def get_stage2_filter():
-    """获取全局 Stage2Filter 单例（线程安全）"""
-    global _stage2_filter
-    if _stage2_filter is None:
-        with _stage2_filter_lock:
-            if _stage2_filter is None:
-                from .utils.stage2_filter import Stage2Filter
-                _stage2_filter = Stage2Filter(_stage2_config)
-                logger.info("Stage2Filter 已初始化")
-    return _stage2_filter
-
-
-def get_schema_retriever(db_source):
-    """获取全局 Schema 检索器单例（线程安全，避免重复初始化检查）"""
-    global schema_retriever
-    if schema_retriever is None:
-        with _schema_retriever_lock:
-            if schema_retriever is None:
-                from .utils.schema_retriever import SchemaRetriever
-                # 仅在 stage2 启用时构造 Stage2Filter
-                stage2_filter = get_stage2_filter() if _stage2_config.get("enabled") else None
-                schema_retriever = SchemaRetriever(
-                    get_redis_client(),
-                    get_embedding_service(),
-                    db_source.mschema,
-                    _retriever_config,
-                    db_source=db_source,
-                    stage2_filter=stage2_filter,
-                )
-                logger.info("Schema 检索器已初始化")
-    return schema_retriever
-
-# Schema 缓存配置
-_SCHEMA_CACHE_TTL = 600  # TTL: 10 分钟（秒）
-_schema_cache = {}  # {cache_key: (schema_str, expire_time)}
-_schema_cache_lock = threading.Lock()
-
-def _get_schema_cache_key(db_name: str, system_prefix: str) -> str:
-    """生成 Schema 缓存键"""
-    return f"{db_name}:{system_prefix}"
-
-def _is_cache_entry_valid(cache_entry, current_time: float) -> bool:
-    """检查缓存条目是否有效"""
-    if cache_entry is None:
-        return False
-    schema_str, expire_time = cache_entry
-    return current_time < expire_time
-
-def _get_schema_from_cache(cache_key: str) -> str:
-    """从缓存获取 Schema（线程安全，检查 TTL）"""
-    with _schema_cache_lock:
-        if cache_key in _schema_cache:
-            cache_entry = _schema_cache[cache_key]
-            current_time = time.time()
-
-            if _is_cache_entry_valid(cache_entry, current_time):
-                schema_str, expire_time = cache_entry
-                logger.debug(f"返回缓存的 Schema (剩余 {int(expire_time - current_time)} 秒)")
-                return schema_str
-            else:
-                # 缓存已过期，删除
-                del _schema_cache[cache_key]
-                logger.debug(f"Schema 缓存已过期: {cache_key}")
-        return None
-
-def _set_schema_to_cache(cache_key: str, schema_str: str) -> None:
-    """将 Schema 存入缓存（线程安全，设置过期时间）"""
-    current_time = time.time()
-    expire_time = current_time + _SCHEMA_CACHE_TTL
-
-    with _schema_cache_lock:
-        _schema_cache[cache_key] = (schema_str, expire_time)
-        logger.debug(f"Schema 已缓存 (TTL: {_SCHEMA_CACHE_TTL} 秒)")
-
-# 测试 Redis 连接（仅在启用时）
-if schema_filter_enabled:
-    try:
-        get_redis_client()  # 测试连接
-        logger.info("Schema 过滤已启用，Redis 连接测试成功")
-    except Exception as e:
-        logger.warning(
-            f"Schema 过滤初始化失败，改为不过滤"
-            f"（{'表名清单模式' if _FALLBACK_TABLE_LIST else '完整 Schema'}）: {e}"
-        )
-        schema_filter_enabled = False
-        # 与 schema_filter.enabled=false 保持一致：配置了 table_list 时走表名清单模式
-        _FULL_TABLE_LIST = _FALLBACK_TABLE_LIST
 
 logger.info("正在初始化 FastMCP...")
 
@@ -571,7 +80,7 @@ async def _ensure_runtime_initialized() -> None:
 
     初始化失败时记录错误并抛出；之后的调用会再次尝试初始化。
     """
-    global _runtime_controller, _lifespan_initialized, _runtime_init_error
+    global _lifespan_initialized, _runtime_init_error
     if _lifespan_initialized:
         return
     async with _get_runtime_init_lock():
@@ -579,14 +88,14 @@ async def _ensure_runtime_initialized() -> None:
             return
         try:
             # 1. 解析运行时配置
-            runtime_config = RuntimeConfig.from_dict(global_config)
+            runtime_config = RuntimeConfig.from_dict(config.global_config)
             runtime_config.validate()
             logger.info(f"运行时配置已加载: max_in_flight={runtime_config.max_in_flight}, "
                         f"max_waiters={runtime_config.max_waiters}")
             
             # 2. 创建 RuntimeController
             rc = RuntimeController(runtime_config)
-            _runtime_controller = rc
+            state.runtime_controller = rc
             
             # 3. 初始化 SqlExecutionManager
             init_sql_manager(
@@ -611,19 +120,18 @@ async def _ensure_runtime_initialized() -> None:
             await rc.start_lag_monitor()
             
             # 7. 初始化 Async HDFS 上传器（仅当 HDFS 启用时）
-            global _async_hdfs_uploader
-            if hdfs_enabled:
-                _async_hdfs_uploader = AsyncHDFSUploader(
-                    hdfs_config,
+            if config.hdfs_enabled:
+                state.async_hdfs_uploader = AsyncHDFSUploader(
+                    config.hdfs_config,
                     timeouts=runtime_config.hdfs_timeouts,
                     max_concurrency=runtime_config.concurrency.hdfs,
                 )
                 logger.info("异步 HDFS 上传器已初始化")
             
             # 8. 初始化 Async Embedding（仅当 Schema 过滤启用时）
-            if schema_filter_enabled:
+            if schema_env.schema_filter_enabled:
                 embedding_svc = init_async_embedding(
-                    embedding_config,
+                    config.embedding_config,
                     schema_metadata_concurrency=runtime_config.concurrency.schema_metadata,
                 )
                 await embedding_svc.start()
@@ -637,8 +145,8 @@ async def _ensure_runtime_initialized() -> None:
         except Exception as e:
             logger.error(f"运行时组件初始化失败: {e}", exc_info=True)
             _runtime_init_error = str(e)
-            if _runtime_controller is not None:
-                _runtime_controller.mark_init_failed(str(e))
+            if state.runtime_controller is not None:
+                state.runtime_controller.mark_init_failed(str(e))
             raise
 
 
@@ -673,17 +181,17 @@ def _wrap_app_with_runtime_init(app) -> None:
     app.router.lifespan_context = lifespan_with_runtime_init
 
 
-mcp = FastMCP("xiyan", lifespan=app_lifespan, **mcp_config)
+mcp = FastMCP("xiyan", lifespan=app_lifespan, **config.mcp_config)
 logger.info("FastMCP 初始化完成")
 
 logger.info("正在注册资源和工具...")
 @mcp.resource(
-    dialect_scheme
+    config.dialect_scheme
     + "://"
     + (
-        global_db_config.get("db_path", "")
-        if dialect.lower() == "sqlite"
-        else "/" + global_db_config.get("database", "")
+        config.global_db_config.get("db_path", "")
+        if config.dialect.lower() == "sqlite"
+        else "/" + config.global_db_config.get("database", "")
     )
 )
 async def read_resource() -> str:
@@ -694,23 +202,23 @@ async def read_resource() -> str:
 
 def _read_schema_resource_sync() -> str:
     """read_resource 的同步实现（在工作线程中执行）"""
-    if is_shutting_down():
+    if state.is_shutting_down():
         return "服务器正在关闭，暂时不接受新请求"
 
     # 检查缓存（带 TTL 检查）
-    cache_key = _get_schema_cache_key(
-        global_db_config.get("database", ""),
-        global_system_prefix
+    cache_key = schema_env.get_schema_cache_key(
+        config.global_db_config.get("database", ""),
+        config.global_system_prefix
     )
 
     # 尝试从缓存获取
-    cached_schema = _get_schema_from_cache(cache_key)
+    cached_schema = schema_env.get_schema_from_cache(cache_key)
     if cached_schema is not None:
         return cached_schema
 
     # 缓存未命中或已过期，生成新的 Schema
     logger.info(f"生成新的 Schema: {cache_key}")
-    db_source = get_db_source()
+    db_source = state.get_db_source()
 
     # 限制最大表数为 500
     schema_str = db_source.mschema.to_mschema(max_tables=500)
@@ -725,12 +233,12 @@ def _read_schema_resource_sync() -> str:
         )
 
     # 存入缓存（带 TTL）
-    _set_schema_to_cache(cache_key, schema_str)
+    schema_env.set_schema_to_cache(cache_key, schema_str)
 
     return schema_str
 
 
-@mcp.resource(dialect_scheme + "://{table_name}", name="read_resource")
+@mcp.resource(config.dialect_scheme + "://{table_name}", name="read_resource")
 async def read_table_resource(table_name: str) -> str:
     """Read table contents."""
     # 反射表结构和查询都是同步 DB I/O，放到线程中执行，避免阻塞事件循环
@@ -741,11 +249,11 @@ def _read_table_resource_sync(table_name: str) -> str:
     """read_table_resource 的同步实现（在工作线程中执行）"""
     # 单次读取的行数上限，避免整表读入内存
     MAX_ROWS = 1000
-    if is_shutting_down():
+    if state.is_shutting_down():
         return "服务器正在关闭，暂时不接受新请求"
     try:
-        db_engine = get_db_engine()
-        db_source = get_db_source()
+        db_engine = state.get_db_engine()
+        db_source = state.get_db_source()
 
         # 验证表名是否存在（防止SQL注入）- 白名单验证
         if table_name not in db_source.mschema.tables:
@@ -905,11 +413,11 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         {"role": "user", "content": f"用户的问题是: {query}"},
     ]
     param = {
-        "model": model_config["name"],
+        "model": config.model_config["name"],
         "messages": messages,
-        "key": model_config["key"],
-        "url": model_config["url"],
-        "api_version": model_config.get("api_version"),
+        "key": config.model_config["key"],
+        "url": config.model_config["url"],
+        "api_version": config.model_config.get("api_version"),
     }
 
     # --- 追踪数据 ---
@@ -927,10 +435,10 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         try:
             if deadline is not None:
                 return await db_env.database.fetch_async(
-                    sql, deadline=deadline, max_rows=_MAX_RESULT_ROWS
+                    sql, deadline=deadline, max_rows=config.MAX_RESULT_ROWS
                 )
             return await asyncio.to_thread(
-                db_env.database.fetch, sql, max_rows=_MAX_RESULT_ROWS
+                db_env.database.fetch, sql, max_rows=config.MAX_RESULT_ROWS
             )
         except ValueError as e:
             return False, str(e)
@@ -942,12 +450,12 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         if gateway is not None and deadline is not None:
             t_llm_start = time.time()
             response = await gateway.chat_completion(
-                base_url=model_config["url"],
-                api_key=model_config["key"],
-                model=model_config["name"],
+                base_url=config.model_config["url"],
+                api_key=config.model_config["key"],
+                model=config.model_config["name"],
                 messages=messages,
                 deadline=deadline,
-                api_version=model_config.get("api_version"),
+                api_version=config.model_config.get("api_version"),
             )
         else:
             # 兼容路径：无 Gateway 时保留旧逻辑
@@ -1054,7 +562,7 @@ async def sql_gen_and_execute(db_env: DataBaseEnv, query: str, deadline: Optiona
         if status:
             # 内存截断代替 fetch_truncated 二次 SQL 执行
             truncated = []
-            for row in _data[:_MAX_RESULT_ROWS]:
+            for row in _data[:config.MAX_RESULT_ROWS]:
                 truncated.append(tuple(
                     str(v)[:30] if v is not None else "" for v in row
                 ))
@@ -1211,11 +719,11 @@ async def sql_fix(
     # ── 按错误类型注入额外上下文，提高修复成功率 ──
 
     # table_not_found: 注入候选表名列表（模糊匹配，带 schema 前缀）
-    if error_type == "table_not_found" and _FULL_TABLE_LIST:
+    if error_type == "table_not_found" and schema_env.FULL_TABLE_LIST:
         wrong_tables = re.findall(r'table "([^"]+)"', error_info)
         if not wrong_tables:
             wrong_tables = extract_tables_from_sql(sql_query)
-        table_map = {t.lower(): t for t in _FULL_TABLE_LIST}
+        table_map = {t.lower(): t for t in schema_env.FULL_TABLE_LIST}
         candidates = []
         for wt in wrong_tables:
             short = wt.split('.')[-1] if '.' in wt else wt
@@ -1225,7 +733,7 @@ async def sql_fix(
                 n=5, cutoff=0.3,
             )
             for m in matches:
-                candidates.append(_qualify_table_name(table_map[m]))
+                candidates.append(schema_env.qualify_table_name(table_map[m]))
         if candidates:
             # 去重（保持顺序）
             candidates = list(dict.fromkeys(candidates))
@@ -1253,23 +761,23 @@ async def sql_fix(
         {"role": "user", "content": user_prompt},
     ]
     param = {
-        "model": model_config["name"],
+        "model": config.model_config["name"],
         "messages": messages,
-        "key": model_config["key"],
-        "url": model_config["url"],
-        "api_version": model_config.get("api_version"),
+        "key": config.model_config["key"],
+        "url": config.model_config["url"],
+        "api_version": config.model_config.get("api_version"),
     }
 
     # 使用 LLM Gateway（支持分组限流 + deadline）
     gateway = get_llm_gateway()
     if gateway is not None and deadline is not None:
         response = await gateway.chat_completion(
-            base_url=model_config["url"],
-            api_key=model_config["key"],
-            model=model_config["name"],
+            base_url=config.model_config["url"],
+            api_key=config.model_config["key"],
+            model=config.model_config["name"],
             messages=messages,
             deadline=deadline,
-            api_version=model_config.get("api_version"),
+            api_version=config.model_config.get("api_version"),
         )
     else:
         # 兼容路径
@@ -1358,15 +866,13 @@ async def call_xiyan(
         run_tag: 实验运行标签；当 batch test 不同 (N,M) 配比时区分用，
                  传入后该次记录会落到 query_tracker_{date}_{tag}.jsonl
     """
-    global schema_retriever
-
     # 检查服务器是否正在关闭
-    if is_shutting_down():
+    if state.is_shutting_down():
         return "服务器正在关闭，暂时不接受新请求"
 
     logger.info(f"Calling tool with arguments: {query}")
     try:
-        db_source = get_db_source()
+        db_source = state.get_db_source()
     except Exception as e:
         return "数据库连接失败" + str(e)
 
@@ -1375,16 +881,16 @@ async def call_xiyan(
     # Schema 过滤
     filtered_table_names = []  # 记录传给 LLM 的候选表名
     retrieval_meta: Dict = {}  # 记录二级筛选元数据
-    if schema_filter_enabled:
+    if schema_env.schema_filter_enabled:
         try:
             # 使用封装函数获取 Schema 检索器（线程安全）
-            retriever = get_schema_retriever(db_source)
+            retriever = state.get_schema_retriever(db_source)
 
             # 检索相关表并构建 Sub-Schema
             table_names, sub_schema, retrieval_meta = await retriever.retrieve_and_build(
                 query,
-                database=global_db_config.get("database"),
-                system_prefix=global_system_prefix,
+                database=config.global_db_config.get("database"),
+                system_prefix=config.global_system_prefix,
                 stage2_enabled=stage2_enabled,
                 stage1_top_n=stage1_n,
                 stage2_top_m=stage2_m,
@@ -1402,13 +908,13 @@ async def call_xiyan(
             # deadline 已到期时退回也来不及生成 SQL，直接交给入口按超时处理
             raise
         except Exception as e:
-            env = _make_fallback_env(db_source, f"Schema 过滤失败: {e}")
+            env = schema_env.make_fallback_env(db_source, f"Schema 过滤失败: {e}")
     else:
         env = DataBaseEnv(db_source)
-        if _FULL_TABLE_LIST:
-            env.mschema_str = _build_table_only_mschema(_FULL_TABLE_LIST)
+        if schema_env.FULL_TABLE_LIST:
+            env.mschema_str = schema_env.build_table_only_mschema(schema_env.FULL_TABLE_LIST)
             logger.info(
-                f"全量表模式: 使用 {len(_FULL_TABLE_LIST)} 张表名构建 M-Schema, "
+                f"全量表模式: 使用 {len(schema_env.FULL_TABLE_LIST)} 张表名构建 M-Schema, "
                 f"{len(env.mschema_str)} 字符"
             )
 
@@ -1444,10 +950,10 @@ async def call_xiyan(
                     "timestamp": datetime.now().isoformat(),
                     "nl_query": query,
                     "tool": "get_data",
-                    "database": global_db_config.get("database", ""),
-                    "dialect": dialect,
+                    "database": config.global_db_config.get("database", ""),
+                    "dialect": config.dialect,
                     "format": format_type,
-                    "schema_filtered": schema_filter_enabled,
+                    "schema_filtered": schema_env.schema_filter_enabled,
                     "initial_sql": tracking.get("initial_sql", ""),
                     "exec_success": exec_success,
                     "exec_error": tracking.get("exec_error"),
@@ -1477,10 +983,10 @@ async def call_xiyan(
                 tracker.record_query(
                     nl_query=query,
                     tool="get_data",
-                    database=global_db_config.get("database", ""),
-                    dialect=dialect,
+                    database=config.global_db_config.get("database", ""),
+                    dialect=config.dialect,
                     format_type=format_type,
-                    schema_filtered=schema_filter_enabled,
+                    schema_filtered=schema_env.schema_filter_enabled,
                     initial_sql=tracking.get("initial_sql", ""),
                     exec_success=exec_success,
                     exec_error=tracking.get("exec_error"),
@@ -1541,7 +1047,7 @@ async def get_data(
             传入后追踪文件会变成 query_tracker_{date}_{tag}.jsonl，且每条记录会带 run_tag 字段。
     """
     # ── 准入控制 + 统一 deadline ──
-    rc = _runtime_controller
+    rc = state.runtime_controller
     if rc is not None:
         try:
             await rc.admission.acquire()
@@ -1642,10 +1148,10 @@ async def extract_hdfs_path_from_query(query: str, deadline: Optional[Deadline] 
             {"role": "user", "content": prompt},
         ]
         param = {
-            "model": model_config["name"],
+            "model": config.model_config["name"],
             "messages": messages,
-            "key": model_config["key"],
-            "url": model_config["url"],
+            "key": config.model_config["key"],
+            "url": config.model_config["url"],
         }
         # 使用 LLM Gateway（如果可用）
         gateway = get_llm_gateway()
@@ -1653,9 +1159,9 @@ async def extract_hdfs_path_from_query(query: str, deadline: Optional[Deadline] 
             deadline = Deadline.after(30)  # 默认 30秒超时
         if gateway is not None:
             response = await gateway.chat_completion(
-                base_url=model_config["url"],
-                api_key=model_config["key"],
-                model=model_config["name"],
+                base_url=config.model_config["url"],
+                api_key=config.model_config["key"],
+                model=config.model_config["name"],
                 messages=messages,
                 deadline=deadline,
             )
@@ -1741,14 +1247,14 @@ async def query_and_upload_to_hdfs(query: str, session_id: str = "", hdfs_path: 
     Raises:
         RuntimeError: If HDFS is not enabled or upload fails
     """
-    if not hdfs_enabled:
+    if not config.hdfs_enabled:
         return [TextContent(
             type="text",
             text="错误: HDFS 功能未启用，请在配置文件中设置 hdfs.enabled = true"
         )]
 
     # ── 准入控制 + 统一 deadline（HDFS 默认 300s）──
-    rc = _runtime_controller
+    rc = state.runtime_controller
     if rc is not None:
         try:
             await rc.admission.acquire()
@@ -1776,14 +1282,14 @@ async def query_and_upload_to_hdfs(query: str, session_id: str = "", hdfs_path: 
 
 async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag: Optional[str], deadline: Optional[Deadline] = None) -> list[TextContent]:
     """HDFS 上传内部实现（已包含准入控制）"""
-    if is_shutting_down():
+    if state.is_shutting_down():
         return [TextContent(type="text", text="服务器正在关闭，暂时不接受新请求")]
 
     logger.info(f"HDFS Upload Query: {query}, hdfs_path: {hdfs_path}")
 
     try:
         # 获取数据库连接
-        db_source = get_db_source()
+        db_source = state.get_db_source()
     except Exception as e:
         logger.error(f"数据库连接失败: {e}")
         return [TextContent(type="text", text=f"数据库连接失败: {str(e)}")]
@@ -1795,20 +1301,20 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
     sub_schema: Optional[str] = None
 
     retriever = None
-    if schema_filter_enabled:
+    if schema_env.schema_filter_enabled:
         try:
-            retriever = get_schema_retriever(db_source)
+            retriever = state.get_schema_retriever(db_source)
         except Exception as e:
             logger.warning(f"Schema 过滤失败: {e}")
 
-    if not hdfs_path and schema_filter_enabled and retriever is not None:
+    if not hdfs_path and schema_env.schema_filter_enabled and retriever is not None:
         # 路径提取与 Schema 检索互不依赖：并发执行（检索仍然使用原始 query）
         async def _retrieve_schema():
             try:
                 return await retriever.retrieve_and_build(
                     query,
-                    database=global_db_config.get("database"),
-                    system_prefix=global_system_prefix,
+                    database=config.global_db_config.get("database"),
+                    system_prefix=config.global_system_prefix,
                     deadline=deadline,
                 )
             except DeadlineExceeded:
@@ -1828,12 +1334,12 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
             if not hdfs_path else ""
         )
         retrieval = None
-        if schema_filter_enabled and retriever is not None:
+        if schema_env.schema_filter_enabled and retriever is not None:
             try:
                 retrieval = await retriever.retrieve_and_build(
                     query,
-                    database=global_db_config.get("database"),
-                    system_prefix=global_system_prefix,
+                    database=config.global_db_config.get("database"),
+                    system_prefix=config.global_system_prefix,
                     deadline=deadline,
                 )
             except DeadlineExceeded:
@@ -1859,13 +1365,13 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
             # Schema 过滤成功：使用 Sub-Schema
             env = DataBaseEnv(db_source)
             env.mschema_str = sub_schema
-        elif schema_filter_enabled:
+        elif schema_env.schema_filter_enabled:
             # Schema 过滤启用但不可用：与 get_data 相同的退回策略
-            env = _make_fallback_env(db_source, "Schema 过滤未产出 Sub-Schema")
+            env = schema_env.make_fallback_env(db_source, "Schema 过滤未产出 Sub-Schema")
         else:
             env = DataBaseEnv(db_source)
-            if _FULL_TABLE_LIST:
-                env.mschema_str = _build_table_only_mschema(_FULL_TABLE_LIST)
+            if schema_env.FULL_TABLE_LIST:
+                env.mschema_str = schema_env.build_table_only_mschema(schema_env.FULL_TABLE_LIST)
 
         # 执行 SQL 查询（使用剥离路径后的查询文本）
         res = await sql_gen_and_execute(env, sql_query, deadline=deadline)
@@ -1891,10 +1397,10 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                         "timestamp": datetime.now().isoformat(),
                         "nl_query": query,
                         "tool": "query_and_upload_to_hdfs",
-                        "database": global_db_config.get("database", ""),
-                        "dialect": dialect,
+                        "database": config.global_db_config.get("database", ""),
+                        "dialect": config.dialect,
                         "hdfs_path": hdfs_path,
-                        "schema_filtered": schema_filter_enabled,
+                        "schema_filtered": schema_env.schema_filter_enabled,
                         "initial_sql": tracking.get("initial_sql", ""),
                         "exec_success": exec_success,
                         "exec_error": tracking.get("exec_error"),
@@ -1920,10 +1426,10 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
                     tracker.record_query(
                         nl_query=query,
                         tool="query_and_upload_to_hdfs",
-                        database=global_db_config.get("database", ""),
-                        dialect=dialect,
+                        database=config.global_db_config.get("database", ""),
+                        dialect=config.dialect,
                         hdfs_path=hdfs_path,
-                        schema_filtered=schema_filter_enabled,
+                        schema_filtered=schema_env.schema_filter_enabled,
                         initial_sql=tracking.get("initial_sql", ""),
                         exec_success=exec_success,
                         exec_error=tracking.get("exec_error"),
@@ -1956,9 +1462,9 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
             return [TextContent(type="text", text=f"SQL 执行失败: {res['error']}")]
 
         # 转换为 Parquet 并上传到 HDFS
-        if _async_hdfs_uploader is not None and deadline is not None:
+        if state.async_hdfs_uploader is not None and deadline is not None:
             # 使用异步 HDFS 上传器
-            hdfs_result_path = await _async_hdfs_uploader.convert_and_upload_async(
+            hdfs_result_path = await state.async_hdfs_uploader.convert_and_upload_async(
                 res,
                 deadline=deadline,
                 request_id=session_id or None,
@@ -1966,7 +1472,7 @@ async def _hdfs_upload_impl(query: str, session_id: str, hdfs_path: str, run_tag
             )
         else:
             # 兼容路径：旧同步上传器
-            uploader = get_hdfs_uploader()
+            uploader = state.get_hdfs_uploader()
             hdfs_result_path = convert_to_parquet_and_upload(
                 res,
                 uploader,
@@ -2006,7 +1512,7 @@ def _add_health_routes(mcp_app):
         return PlainTextResponse("ok")
     
     async def health_ready(request):
-        rc = _runtime_controller
+        rc = state.runtime_controller
         if _runtime_init_error is not None and not _lifespan_initialized:
             return PlainTextResponse("init failed", status_code=503)
         if rc is None:
@@ -2016,7 +1522,7 @@ def _add_health_routes(mcp_app):
         return PlainTextResponse("not ready", status_code=503)
     
     async def metrics_endpoint(request):
-        rc = _runtime_controller
+        rc = state.runtime_controller
         if rc is None:
             return JSONResponse({"error": "not initialized"}, status_code=503)
         return JSONResponse(rc.get_metrics_snapshot())

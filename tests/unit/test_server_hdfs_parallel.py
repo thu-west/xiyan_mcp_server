@@ -7,26 +7,27 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import xiyan_mcp_server.server as server
+from xiyan_mcp_server import config, schema_env, state
 from xiyan_mcp_server.runtime import Deadline
 
 
 @pytest.fixture
 def hdfs_env(monkeypatch):
     """隔离 server 模块外部依赖（DB、HDFS、LLM）"""
-    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
-    monkeypatch.setattr(server, "schema_filter_enabled", True)
-    monkeypatch.setattr(server, "global_db_config", {"database": "public"})
-    monkeypatch.setattr(server, "global_system_prefix", "cockroach")
-    monkeypatch.setattr(server, "_async_hdfs_uploader", None)
+    monkeypatch.setattr(state, "is_shutting_down", lambda: False)
+    monkeypatch.setattr(schema_env, "schema_filter_enabled", True)
+    monkeypatch.setattr(config, "global_db_config", {"database": "public"})
+    monkeypatch.setattr(config, "global_system_prefix", "cockroach")
+    monkeypatch.setattr(state, "async_hdfs_uploader", None)
 
     db_source = MagicMock()
     db_source.dialect = "greptimedb"
     db_source.db_name = "public"
     db_source.mschema = MagicMock()
     db_source.mschema.to_mschema.return_value = "FULL SCHEMA"
-    monkeypatch.setattr(server, "get_db_source", lambda: db_source)
+    monkeypatch.setattr(state, "get_db_source", lambda: db_source)
 
-    monkeypatch.setattr(server, "get_hdfs_uploader", lambda: MagicMock())
+    monkeypatch.setattr(state, "get_hdfs_uploader", lambda: MagicMock())
     monkeypatch.setattr(
         server,
         "convert_to_parquet_and_upload",
@@ -42,7 +43,7 @@ def hdfs_env(monkeypatch):
     monkeypatch.setattr(server, "sql_gen_and_execute", _fake_sql_gen)
 
     retriever = MagicMock()
-    monkeypatch.setattr(server, "get_schema_retriever", lambda db_source: retriever)
+    monkeypatch.setattr(state, "get_schema_retriever", lambda db_source: retriever)
     return {"retriever": retriever, "sql_calls": sql_calls}
 
 
@@ -173,7 +174,7 @@ class TestHdfsParallel:
 
     @pytest.mark.asyncio
     async def test_filter_disabled_skips_retrieval(self, monkeypatch, hdfs_env):
-        monkeypatch.setattr(server, "schema_filter_enabled", False)
+        monkeypatch.setattr(schema_env, "schema_filter_enabled", False)
 
         async def _fake_extract(query, deadline=None):
             return "report"

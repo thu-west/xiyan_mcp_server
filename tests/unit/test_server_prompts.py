@@ -309,7 +309,7 @@ class TestPromptOptimizationChanges:
     def test_table_not_found_injects_candidates(self):
         """Task 4: table_not_found 应注入候选表名列表"""
         assert "difflib" in self.source, "应导入 difflib"
-        assert "_FULL_TABLE_LIST" in self.source
+        assert "FULL_TABLE_LIST" in self.source
         assert "get_close_matches" in self.source
 
     def test_column_not_found_injects_valid_fields(self):

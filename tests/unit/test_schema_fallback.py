@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from xiyan_mcp_server import server
+from xiyan_mcp_server import schema_env, state
 
 
 class _MSchema:
@@ -31,8 +32,8 @@ def _make_db_source():
 @pytest.fixture
 def db_source(monkeypatch):
     source = _make_db_source()
-    monkeypatch.setattr(server, "get_db_source", lambda: source)
-    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
+    monkeypatch.setattr(state, "get_db_source", lambda: source)
+    monkeypatch.setattr(state, "is_shutting_down", lambda: False)
     return source
 
 
@@ -41,8 +42,8 @@ def failing_retriever(monkeypatch):
     def _raise(db_source):
         raise ConnectionError("embedding unavailable")
 
-    monkeypatch.setattr(server, "schema_filter_enabled", True)
-    monkeypatch.setattr(server, "get_schema_retriever", _raise)
+    monkeypatch.setattr(schema_env, "schema_filter_enabled", True)
+    monkeypatch.setattr(state, "get_schema_retriever", _raise)
 
 
 @pytest.fixture
@@ -58,8 +59,8 @@ def captured_env(monkeypatch):
 
 
 def test_fallback_env_uses_table_list_without_full_render(db_source, monkeypatch):
-    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", ["t_b", "t_a"])
-    env = server._make_fallback_env(db_source, "test")
+    monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", ["t_b", "t_a"])
+    env = schema_env.make_fallback_env(db_source, "test")
     schema = env.mschema_str
     assert "# Table: cockroach_metrics.t_a" in schema
     assert "# Table: cockroach_metrics.t_b" in schema
@@ -67,8 +68,8 @@ def test_fallback_env_uses_table_list_without_full_render(db_source, monkeypatch
 
 
 def test_fallback_env_without_table_list_keeps_full_schema(db_source, monkeypatch):
-    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", None)
-    env = server._make_fallback_env(db_source, "test")
+    monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", None)
+    env = schema_env.make_fallback_env(db_source, "test")
     assert env.mschema_str == "FULL_SCHEMA"
     assert db_source.mschema.full_render_calls == 1
 
@@ -76,7 +77,7 @@ def test_fallback_env_without_table_list_keeps_full_schema(db_source, monkeypatc
 async def test_get_data_retrieval_failure_falls_back_to_table_list(
     db_source, failing_retriever, captured_env, monkeypatch
 ):
-    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", ["t_a"])
+    monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", ["t_a"])
     result = await server.call_xiyan("q")
     assert result == "错误: stop here"
     assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
@@ -86,7 +87,7 @@ async def test_get_data_retrieval_failure_falls_back_to_table_list(
 async def test_get_data_retrieval_failure_without_table_list_uses_full_schema(
     db_source, failing_retriever, captured_env, monkeypatch
 ):
-    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", None)
+    monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", None)
     await server.call_xiyan("q")
     assert captured_env["mschema_str"] == "FULL_SCHEMA"
 
@@ -94,7 +95,7 @@ async def test_get_data_retrieval_failure_without_table_list_uses_full_schema(
 async def test_hdfs_retrieval_failure_falls_back_to_table_list(
     db_source, failing_retriever, captured_env, monkeypatch
 ):
-    monkeypatch.setattr(server, "_FALLBACK_TABLE_LIST", ["t_a"])
+    monkeypatch.setattr(schema_env, "FALLBACK_TABLE_LIST", ["t_a"])
     await server._hdfs_upload_impl("q", "", "/data/out.parquet", None)
     assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
     assert db_source.mschema.full_render_calls == 0
@@ -103,8 +104,8 @@ async def test_hdfs_retrieval_failure_falls_back_to_table_list(
 async def test_hdfs_filter_disabled_uses_full_table_list_like_get_data(
     db_source, captured_env, monkeypatch
 ):
-    monkeypatch.setattr(server, "schema_filter_enabled", False)
-    monkeypatch.setattr(server, "_FULL_TABLE_LIST", ["t_a"])
+    monkeypatch.setattr(schema_env, "schema_filter_enabled", False)
+    monkeypatch.setattr(schema_env, "FULL_TABLE_LIST", ["t_a"])
     await server._hdfs_upload_impl("q", "", "/data/out.parquet", None)
     assert "# Table: cockroach_metrics.t_a" in captured_env["mschema_str"]
     assert db_source.mschema.full_render_calls == 0
