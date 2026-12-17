@@ -17,7 +17,7 @@ from typing import List, Dict, Optional
 
 from openai import AsyncOpenAI
 
-from ..runtime import Deadline
+from ..runtime import Deadline, DeadlineExceeded
 from .llm_gateway import get_llm_gateway
 
 logger = logging.getLogger(__name__)
@@ -271,6 +271,9 @@ class Stage2Filter:
                             }
                         },
                     )
+        except DeadlineExceeded:
+            # 请求 deadline 已到期：原样抛出，由入口按超时处理，不包装成可退回的精筛失败
+            raise
         except Exception as e:
             # 把完整错误打到 logger.error，并连同 prompt 头尾片段一起暴露给上层
             logger.error(
