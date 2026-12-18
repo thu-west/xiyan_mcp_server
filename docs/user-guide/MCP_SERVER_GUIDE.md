@@ -315,7 +315,7 @@ print(resp.json())
 
 ## 版本信息
 
-- **当前版本**: v0.1.5+
+- **当前版本**: v0.2.0
 - **许可证**: Apache 2.0
 - **代码仓库**: https://github.com/4iKZ/xiyan_mcp_server
 - **上游项目**: [XGenerationLab/XiYan-SQL](https://github.com/XGenerationLab/XiYan-SQL)

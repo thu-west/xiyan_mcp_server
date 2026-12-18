@@ -111,9 +111,9 @@ pip install -e '.[local-embedding]'
 
 ```bash
 # 下载特定版本的源码
-wget https://github.com/4iKZ/xiyan_mcp_server/archive/refs/tags/v0.1.5.tar.gz
-tar -xzf v0.1.5.tar.gz
-cd xiyan_mcp_server-0.1.5
+wget https://github.com/4iKZ/xiyan_mcp_server/archive/refs/tags/v0.2.0.tar.gz
+tar -xzf v0.2.0.tar.gz
+cd xiyan_mcp_server-0.2.0
 
 # 安装依赖
 pip install -e .
@@ -573,6 +573,31 @@ database_pool:
 3. 确保文档包含表名、列名、数据类型和业务说明等信息
 
 ## 更新日志
+
+### v0.2.0 (2026-12-17)
+
+**运行时与并发**
+- 新增运行时契约：请求准入控制（`max_in_flight` / `max_waiters`）、统一 deadline、统一错误码（`OVERLOADED` / `DEADLINE_EXCEEDED` / `SERVER_DRAINING` / `NOT_READY`）
+- 数据库执行、LLM 调用（分组限流的 LLM Gateway）、Embedding、HDFS 上传、查询追踪全部异步化，热路径 I/O 移出事件循环
+- 运行时组件在服务启动时初始化；新增 `/health/live` 与 `/health/ready` 健康检查
+- 结果行数上限 `runtime.max_result_rows`，默认 50000，同时作用于 `get_data` 和 HDFS 导出
+
+**Schema 检索与 SQL 生成**
+- 二级筛选（Stage-2）：向量粗召回后由模型精筛候选表；检索失败或超时时退回全量表清单
+- 全量表清单模式与 Schema 缓存预热
+- 强化 GreptimeDB 方言规则，按错误类型选择 SQL 修复提示词，自动注入 LIMIT
+- 补充 SQL 安全校验
+
+**修复**
+- 修复 lifespan 按会话触发导致的崩溃、健康检查端点导致 lifespan 未触发、MCP SDK 会话被 DELETE 请求销毁等问题
+- 修复 Stage-2 超时未生效、连接池配置在 `concurrency.sql < 4` 时被误拒、HDFS 路径提取静默失效等问题
+
+**工程**
+- `server.py` 按职责拆分为 config、state、sql_pipeline、prompts、query_flow、hdfs_flow 等模块，外部接口不变
+- 建立 pytest 测试框架（unit / integration / e2e），新增 GitHub Actions CI（ruff + pytest）
+- 依赖整理：本地 Embedding 模型所需依赖移到可选依赖 `local-embedding`；Docker 镜像与多副本部署配置更新
+- 新增评测与压测脚本：批量评测、Judge、噪声切换、知识库索引、并发压测
+- 移除未使用的 PyPI 发布工作流（PyPI 上的同名包属于上游项目）
 
 ### v0.1.5 (2025-02-05) - Beta
 
