@@ -104,8 +104,6 @@ async def call_xiyan(
                     retrieval_meta=retrieval_meta,
                     run_tag=run_tag,
                     format_type=format_type,
-                    include_result_preview=True,
-                    include_stage2_details=True,
                 ))
         except Exception as e:
             logger.error(f"追踪记录写入失败: {e}", exc_info=True)
