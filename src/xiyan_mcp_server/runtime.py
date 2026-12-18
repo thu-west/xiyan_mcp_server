@@ -78,12 +78,14 @@ class ErrorCode(str, Enum):
     OVERLOADED = "OVERLOADED"
     DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED"
     SERVER_DRAINING = "SERVER_DRAINING"
+    NOT_READY = "NOT_READY"
 
 
 ERROR_MESSAGES = {
     ErrorCode.OVERLOADED: "错误[OVERLOADED]: 服务繁忙，请稍后重试",
     ErrorCode.DEADLINE_EXCEEDED: "错误[DEADLINE_EXCEEDED]: 请求处理超时",
     ErrorCode.SERVER_DRAINING: "错误[SERVER_DRAINING]: 服务器正在关闭，暂时不接受新请求",
+    ErrorCode.NOT_READY: "错误[NOT_READY]: 服务尚未就绪，请稍后重试",
 }
 
 

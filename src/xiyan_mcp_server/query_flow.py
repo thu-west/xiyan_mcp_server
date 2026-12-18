@@ -133,7 +133,7 @@ async def run_get_data(
     rc = state.runtime_controller
     if rc is None:
         # 运行时组件在服务启动 / 会话建立时完成初始化，正常不会走到这里
-        return [TextContent(type="text", text=state.NOT_READY_TEXT)]
+        return [TextContent(type="text", text=error_response(ErrorCode.NOT_READY))]
 
     try:
         await rc.admission.acquire()

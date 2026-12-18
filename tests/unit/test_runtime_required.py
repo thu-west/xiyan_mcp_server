@@ -7,7 +7,7 @@
 import pytest
 
 from xiyan_mcp_server import config, hdfs_flow, query_flow, sql_pipeline, state
-from xiyan_mcp_server.runtime import Deadline
+from xiyan_mcp_server.runtime import Deadline, ErrorCode, error_response
 
 
 @pytest.mark.asyncio
@@ -16,7 +16,7 @@ async def test_get_data_without_runtime_returns_not_ready(monkeypatch):
 
     result = await query_flow.run_get_data("查询数据")
 
-    assert result[0].text == state.NOT_READY_TEXT
+    assert result[0].text == error_response(ErrorCode.NOT_READY)
 
 
 @pytest.mark.asyncio
@@ -26,7 +26,7 @@ async def test_hdfs_upload_without_runtime_returns_not_ready(monkeypatch):
 
     result = await hdfs_flow.run_hdfs_upload("查询数据，上传到HDFS")
 
-    assert result[0].text == state.NOT_READY_TEXT
+    assert result[0].text == error_response(ErrorCode.NOT_READY)
 
 
 @pytest.mark.asyncio

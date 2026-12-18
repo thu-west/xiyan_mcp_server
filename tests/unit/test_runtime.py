@@ -98,6 +98,7 @@ class TestErrorCodes:
         assert "OVERLOADED" in ERROR_MESSAGES[ErrorCode.OVERLOADED]
         assert "DEADLINE_EXCEEDED" in ERROR_MESSAGES[ErrorCode.DEADLINE_EXCEEDED]
         assert "SERVER_DRAINING" in ERROR_MESSAGES[ErrorCode.SERVER_DRAINING]
+        assert "NOT_READY" in ERROR_MESSAGES[ErrorCode.NOT_READY]
 
     def test_error_response(self):
         resp = error_response(ErrorCode.OVERLOADED)
