@@ -70,7 +70,12 @@ Thumbs.db
 # Claude AI
 .claude/
 .trae/
+.codegraph
 docs/research-log/
+# 优化 / 重构的任务拆分与验收文档（只在本地使用）
+docs/perf-async/
+docs/cleanup-r2/
+docs/refactor-r3/
 query_tracker_logs/
 # Project-specific
 CLAUDE.md
