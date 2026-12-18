@@ -16,6 +16,7 @@ import datetime
 import json
 import logging
 import os
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -224,8 +225,6 @@ class AsyncQueryTracker:
 # ═══════════════════════════════════════════════════════════
 # 全局单例
 # ═══════════════════════════════════════════════════════════
-
-import threading
 
 _async_tracker: Optional[AsyncQueryTracker] = None
 _async_tracker_lock = threading.Lock()

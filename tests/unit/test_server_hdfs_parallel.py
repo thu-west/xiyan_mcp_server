@@ -6,32 +6,29 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import xiyan_mcp_server.server as server
+import xiyan_mcp_server.hdfs_flow as hdfs_flow
+from xiyan_mcp_server import config, schema_env, sql_pipeline, state
 from xiyan_mcp_server.runtime import Deadline
 
 
 @pytest.fixture
 def hdfs_env(monkeypatch):
     """隔离 server 模块外部依赖（DB、HDFS、LLM）"""
-    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
-    monkeypatch.setattr(server, "schema_filter_enabled", True)
-    monkeypatch.setattr(server, "global_db_config", {"database": "public"})
-    monkeypatch.setattr(server, "global_system_prefix", "cockroach")
-    monkeypatch.setattr(server, "_async_hdfs_uploader", None)
+    monkeypatch.setattr(state, "is_shutting_down", lambda: False)
+    monkeypatch.setattr(schema_env, "schema_filter_enabled", True)
+    monkeypatch.setattr(config, "global_db_config", {"database": "public"})
+    monkeypatch.setattr(config, "global_system_prefix", "cockroach")
 
     db_source = MagicMock()
     db_source.dialect = "greptimedb"
     db_source.db_name = "public"
     db_source.mschema = MagicMock()
     db_source.mschema.to_mschema.return_value = "FULL SCHEMA"
-    monkeypatch.setattr(server, "get_db_source", lambda: db_source)
+    monkeypatch.setattr(state, "get_db_source", lambda: db_source)
 
-    monkeypatch.setattr(server, "get_hdfs_uploader", lambda: MagicMock())
-    monkeypatch.setattr(
-        server,
-        "convert_to_parquet_and_upload",
-        lambda *args, **kwargs: "/fake/result.parquet",
-    )
+    uploader = MagicMock()
+    uploader.convert_and_upload_async = AsyncMock(return_value="/fake/result.parquet")
+    monkeypatch.setattr(state, "async_hdfs_uploader", uploader)
 
     sql_calls = []
 
@@ -39,10 +36,10 @@ def hdfs_env(monkeypatch):
         sql_calls.append({"env": env, "query": sql_query, "deadline": deadline})
         return {"truncated_results": [], "fields": []}
 
-    monkeypatch.setattr(server, "sql_gen_and_execute", _fake_sql_gen)
+    monkeypatch.setattr(sql_pipeline, "sql_gen_and_execute", _fake_sql_gen)
 
     retriever = MagicMock()
-    monkeypatch.setattr(server, "get_schema_retriever", lambda db_source: retriever)
+    monkeypatch.setattr(state, "get_schema_retriever", lambda db_source: retriever)
     return {"retriever": retriever, "sql_calls": sql_calls}
 
 
@@ -61,11 +58,11 @@ class TestHdfsParallel:
             await asyncio.sleep(0.3)
             return ["public.t1"], "SUB SCHEMA", {"stage2_enabled": False}
 
-        monkeypatch.setattr(server, "extract_hdfs_path_from_query", _fake_extract)
+        monkeypatch.setattr(hdfs_flow, "extract_hdfs_path_from_query", _fake_extract)
         hdfs_env["retriever"].retrieve_and_build = AsyncMock(side_effect=_fake_retrieve)
 
         start = time.perf_counter()
-        result = await server._hdfs_upload_impl(
+        result = await hdfs_flow._hdfs_upload_impl(
             "查询数据，命名为report上传到HDFS", "", "", None, deadline=None
         )
         elapsed = time.perf_counter() - start
@@ -84,12 +81,12 @@ class TestHdfsParallel:
         async def _failing_retrieve(query, **kwargs):
             raise RuntimeError("retrieval boom")
 
-        monkeypatch.setattr(server, "extract_hdfs_path_from_query", _fake_extract)
+        monkeypatch.setattr(hdfs_flow, "extract_hdfs_path_from_query", _fake_extract)
         hdfs_env["retriever"].retrieve_and_build = AsyncMock(
             side_effect=_failing_retrieve
         )
 
-        result = await server._hdfs_upload_impl("查询数据", "", "", None, deadline=None)
+        result = await hdfs_flow._hdfs_upload_impl("查询数据", "", "", None, deadline=None)
 
         assert "数据已成功上传到 HDFS" in result[0].text
         env = hdfs_env["sql_calls"][0]["env"]
@@ -108,10 +105,10 @@ class TestHdfsParallel:
         async def _fake_retrieve(query, **kwargs):
             return ["public.cpu"], "SUB SCHEMA", {"stage2_enabled": False}
 
-        monkeypatch.setattr(server, "extract_hdfs_path_from_query", _fake_extract)
+        monkeypatch.setattr(hdfs_flow, "extract_hdfs_path_from_query", _fake_extract)
         hdfs_env["retriever"].retrieve_and_build = AsyncMock(side_effect=_fake_retrieve)
 
-        result = await server._hdfs_upload_impl(
+        result = await hdfs_flow._hdfs_upload_impl(
             original_query, "", "", None, deadline=None
         )
 
@@ -120,7 +117,7 @@ class TestHdfsParallel:
         retrieved_query = hdfs_env["retriever"].retrieve_and_build.await_args.args[0]
         assert retrieved_query == original_query
         # SQL 生成使用剥离路径后的查询
-        expected_sql_query = server._strip_path_clauses(original_query)
+        expected_sql_query = hdfs_flow._strip_path_clauses(original_query)
         assert expected_sql_query != original_query
         assert hdfs_env["sql_calls"][0]["query"] == expected_sql_query
         # Sub-Schema 生效
@@ -140,11 +137,11 @@ class TestHdfsParallel:
             seen["retrieve"] = kwargs.get("deadline")
             return ["public.t1"], "SUB", {"stage2_enabled": False}
 
-        monkeypatch.setattr(server, "extract_hdfs_path_from_query", _fake_extract)
+        monkeypatch.setattr(hdfs_flow, "extract_hdfs_path_from_query", _fake_extract)
         hdfs_env["retriever"].retrieve_and_build = AsyncMock(side_effect=_fake_retrieve)
 
         deadline = Deadline.after(10)
-        await server._hdfs_upload_impl("查询数据", "", "", None, deadline=deadline)
+        await hdfs_flow._hdfs_upload_impl("查询数据", "", "", None, deadline=deadline)
 
         assert seen["extract"] is deadline
         assert seen["retrieve"] is deadline
@@ -160,10 +157,10 @@ class TestHdfsParallel:
         async def _fake_retrieve(query, **kwargs):
             return ["public.t1"], "SUB", {"stage2_enabled": False}
 
-        monkeypatch.setattr(server, "extract_hdfs_path_from_query", _fake_extract)
+        monkeypatch.setattr(hdfs_flow, "extract_hdfs_path_from_query", _fake_extract)
         hdfs_env["retriever"].retrieve_and_build = AsyncMock(side_effect=_fake_retrieve)
 
-        result = await server._hdfs_upload_impl(
+        result = await hdfs_flow._hdfs_upload_impl(
             "查询数据", "", "proj/report", None, deadline=None
         )
 
@@ -173,15 +170,15 @@ class TestHdfsParallel:
 
     @pytest.mark.asyncio
     async def test_filter_disabled_skips_retrieval(self, monkeypatch, hdfs_env):
-        monkeypatch.setattr(server, "schema_filter_enabled", False)
+        monkeypatch.setattr(schema_env, "schema_filter_enabled", False)
 
         async def _fake_extract(query, deadline=None):
             return "report"
 
-        monkeypatch.setattr(server, "extract_hdfs_path_from_query", _fake_extract)
+        monkeypatch.setattr(hdfs_flow, "extract_hdfs_path_from_query", _fake_extract)
         hdfs_env["retriever"].retrieve_and_build = AsyncMock()
 
-        result = await server._hdfs_upload_impl(
+        result = await hdfs_flow._hdfs_upload_impl(
             "查询数据，命名为report上传到HDFS", "", "", None, deadline=None
         )
 

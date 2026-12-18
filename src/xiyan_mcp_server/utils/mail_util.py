@@ -11,7 +11,6 @@ import smtplib
 import ssl
 from email.mime.text import MIMEText
 from email.utils import formatdate
-from pathlib import Path
 from typing import Any, Dict, Optional
 
 import yaml

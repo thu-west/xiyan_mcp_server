@@ -9,9 +9,9 @@ GreptimeDB 支持 PostgreSQL 协议，但其 pg_catalog 实现不完整（缺少
 """
 
 from sqlalchemy.dialects.postgresql import psycopg2 as postgresql_psycopg2
-from sqlalchemy.dialects.postgresql.base import PGDialect, PGInspector
-from sqlalchemy.engine import reflection
+from sqlalchemy.dialects.postgresql.base import PGInspector
 from sqlalchemy import text
+from sqlalchemy.dialects import registry
 import logging
 
 logger = logging.getLogger("greptimedb_dialect")
@@ -196,6 +196,5 @@ class GreptimeDBDialect(postgresql_psycopg2.PGDialect_psycopg2):
 
 
 # 注册方言 - 只注册基础方言名
-from sqlalchemy.dialects import registry
 registry.register("greptimedb", "xiyan_mcp_server.utils.greptimedb_dialect", "GreptimeDBDialect")
 

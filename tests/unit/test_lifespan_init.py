@@ -6,7 +6,8 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from xiyan_mcp_server import server
+from xiyan_mcp_server import http_routes, lifespan, server
+from xiyan_mcp_server import config, schema_env, state
 
 
 class _FakeController:
@@ -50,22 +51,22 @@ def fake_runtime(monkeypatch):
         return _FakeTracker()
 
     _FakeController.instances = 0
-    monkeypatch.setattr(server, "RuntimeController", _FakeController)
-    monkeypatch.setattr(server, "init_sql_manager", _init_sql_manager)
-    monkeypatch.setattr(server, "init_llm_gateway", _init_llm_gateway)
-    monkeypatch.setattr(server, "init_async_tracker", _init_async_tracker)
-    monkeypatch.setattr(server, "hdfs_enabled", False)
-    monkeypatch.setattr(server, "schema_filter_enabled", False)
-    monkeypatch.setattr(server, "_lifespan_initialized", False)
-    monkeypatch.setattr(server, "_runtime_controller", None)
-    monkeypatch.setattr(server, "_runtime_init_error", None)
-    monkeypatch.setattr(server, "_runtime_init_lock", None)
-    monkeypatch.setattr(server, "_runtime_init_lock_loop", None)
+    monkeypatch.setattr(lifespan, "RuntimeController", _FakeController)
+    monkeypatch.setattr(lifespan, "init_sql_manager", _init_sql_manager)
+    monkeypatch.setattr(lifespan, "init_llm_gateway", _init_llm_gateway)
+    monkeypatch.setattr(lifespan, "init_async_tracker", _init_async_tracker)
+    monkeypatch.setattr(config, "hdfs_enabled", False)
+    monkeypatch.setattr(schema_env, "schema_filter_enabled", False)
+    monkeypatch.setattr(lifespan, "lifespan_initialized", False)
+    monkeypatch.setattr(state, "runtime_controller", None)
+    monkeypatch.setattr(lifespan, "runtime_init_error", None)
+    monkeypatch.setattr(lifespan, "_runtime_init_lock", None)
+    monkeypatch.setattr(lifespan, "_runtime_init_lock_loop", None)
     return calls
 
 
 async def _enter_session_lifespan():
-    async with server.app_lifespan(None):
+    async with lifespan.app_lifespan(None):
         await asyncio.sleep(0)
 
 
@@ -74,26 +75,26 @@ async def test_concurrent_sessions_initialize_only_once(fake_runtime):
 
     assert fake_runtime == {"sql": 1, "gateway": 1, "tracker": 1}
     assert _FakeController.instances == 1
-    assert server._lifespan_initialized is True
-    assert server._runtime_controller.is_ready is True
+    assert lifespan.lifespan_initialized is True
+    assert state.runtime_controller.is_ready is True
 
 
 async def test_failed_init_is_recorded_and_retried(fake_runtime, monkeypatch):
     def _boom(**kwargs):
         raise RuntimeError("gateway down")
 
-    monkeypatch.setattr(server, "init_llm_gateway", _boom)
+    monkeypatch.setattr(lifespan, "init_llm_gateway", _boom)
     with pytest.raises(RuntimeError, match="gateway down"):
-        await server._ensure_runtime_initialized()
-    assert server._lifespan_initialized is False
-    assert server._runtime_init_error == "gateway down"
-    assert server._runtime_controller.init_error == "gateway down"
+        await lifespan._ensure_runtime_initialized()
+    assert lifespan.lifespan_initialized is False
+    assert lifespan.runtime_init_error == "gateway down"
+    assert state.runtime_controller.init_error == "gateway down"
 
     # 故障恢复后，下一次调用会重新初始化并清除错误
-    monkeypatch.setattr(server, "init_llm_gateway", lambda **kwargs: None)
-    await server._ensure_runtime_initialized()
-    assert server._lifespan_initialized is True
-    assert server._runtime_init_error is None
+    monkeypatch.setattr(lifespan, "init_llm_gateway", lambda **kwargs: None)
+    await lifespan._ensure_runtime_initialized()
+    assert lifespan.lifespan_initialized is True
+    assert lifespan.runtime_init_error is None
 
 
 def _build_app():
@@ -109,8 +110,8 @@ def _build_app():
         lifespan_events.append("exit")
 
     app = Starlette(lifespan=original_lifespan)
-    server._add_health_routes(app)
-    server._wrap_app_with_runtime_init(app)
+    http_routes.add_health_routes(app)
+    lifespan.wrap_app_with_runtime_init(app)
     return app, lifespan_events
 
 
@@ -129,7 +130,7 @@ def test_startup_init_failure_keeps_serving_and_reports_503(fake_runtime, monkey
     def _boom(**kwargs):
         raise ValueError("bad config")
 
-    monkeypatch.setattr(server, "init_sql_manager", _boom)
+    monkeypatch.setattr(lifespan, "init_sql_manager", _boom)
     app, lifespan_events = _build_app()
     with TestClient(app) as client:
         assert client.get("/health/live").status_code == 200

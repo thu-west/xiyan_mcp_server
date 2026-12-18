@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from xiyan_mcp_server import server
+from xiyan_mcp_server import config, state
 from xiyan_mcp_server.runtime import RuntimeConfig
 from xiyan_mcp_server.utils import db_util
 
@@ -53,10 +53,10 @@ def test_init_db_conn_without_pool_config_uses_defaults(monkeypatch):
 
 
 def test_server_pool_config_follows_database_pool_section():
-    rc = RuntimeConfig.from_dict(server.global_config)
-    assert server._DB_POOL_CONFIG["pool_size"] == rc.database.pool_size
-    assert server._DB_POOL_CONFIG["max_overflow"] == rc.database.max_overflow
-    assert server._DB_POOL_CONFIG["pool_timeout"] == rc.database.pool_timeout_seconds
+    rc = RuntimeConfig.from_dict(config.global_config)
+    assert config.DB_POOL_CONFIG["pool_size"] == rc.database.pool_size
+    assert config.DB_POOL_CONFIG["max_overflow"] == rc.database.max_overflow
+    assert config.DB_POOL_CONFIG["pool_timeout"] == rc.database.pool_timeout_seconds
 
 
 def test_get_db_engine_uses_server_pool_config(monkeypatch):
@@ -66,7 +66,7 @@ def test_get_db_engine_uses_server_pool_config(monkeypatch):
         captured["pool_config"] = pool_config
         return "ENGINE"
 
-    monkeypatch.setattr(server, "init_db_conn", _fake_init_db_conn)
-    monkeypatch.setattr(server, "_db_engine", None)
-    assert server.get_db_engine() == "ENGINE"
-    assert captured["pool_config"] is server._DB_POOL_CONFIG
+    monkeypatch.setattr(state, "init_db_conn", _fake_init_db_conn)
+    monkeypatch.setattr(state, "_db_engine", None)
+    assert state.get_db_engine() == "ENGINE"
+    assert captured["pool_config"] is config.DB_POOL_CONFIG

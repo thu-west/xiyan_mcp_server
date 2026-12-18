@@ -9,6 +9,7 @@
 
 import asyncio
 import logging
+import threading
 from typing import List, Optional
 
 from ..runtime import Deadline, DeadlineExceeded
@@ -271,8 +272,6 @@ class AsyncRedisClient:
 # ═══════════════════════════════════════════════════════════
 # 全局单例管理
 # ═══════════════════════════════════════════════════════════
-
-import threading
 
 _async_embedding: Optional[AsyncEmbeddingService] = None
 _async_embedding_lock = threading.Lock()

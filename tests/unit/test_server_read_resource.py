@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, text
 
 from xiyan_mcp_server import server
+from xiyan_mcp_server import config, schema_env, state
 
 
 class _StubDbSource:
@@ -51,9 +52,9 @@ def sqlite_engine(tmp_path):
 @pytest.fixture
 def stub_source(sqlite_engine, monkeypatch):
     stub = _StubDbSource(sqlite_engine, ["items"])
-    monkeypatch.setattr(server, "get_db_engine", lambda: sqlite_engine)
-    monkeypatch.setattr(server, "get_db_source", lambda: stub)
-    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
+    monkeypatch.setattr(state, "get_db_engine", lambda: sqlite_engine)
+    monkeypatch.setattr(state, "get_db_source", lambda: stub)
+    monkeypatch.setattr(state, "is_shutting_down", lambda: False)
     return stub
 
 
@@ -87,11 +88,11 @@ async def test_table_resource_queries_db_off_event_loop_thread(stub_source):
 async def test_table_resource_registered_with_same_uri_and_name(stub_source):
     """通过 FastMCP 按 URI 读取，资源名保持 read_resource 不变"""
     templates = await server.mcp.list_resource_templates()
-    table_templates = [t for t in templates if t.uriTemplate == f"{server.dialect_scheme}://{{table_name}}"]
+    table_templates = [t for t in templates if t.uriTemplate == f"{config.dialect_scheme}://{{table_name}}"]
     assert len(table_templates) == 1
     assert table_templates[0].name == "read_resource"
 
-    contents = await server.mcp.read_resource(f"{server.dialect_scheme}://items")
+    contents = await server.mcp.read_resource(f"{config.dialect_scheme}://items")
     text_out = list(contents)[0].content
     assert text_out.splitlines()[0] == "id,name"
 
@@ -107,10 +108,10 @@ async def test_schema_resource_renders_off_event_loop_thread(monkeypatch):
             render_threads.append(threading.get_ident())
             return "SCHEMA"
 
-    monkeypatch.setattr(server, "get_db_source", lambda: SimpleNamespace(mschema=_MSchema()))
-    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
-    monkeypatch.setattr(server, "_get_schema_from_cache", lambda key: None)
-    monkeypatch.setattr(server, "_set_schema_to_cache", lambda key, value: None)
+    monkeypatch.setattr(state, "get_db_source", lambda: SimpleNamespace(mschema=_MSchema()))
+    monkeypatch.setattr(state, "is_shutting_down", lambda: False)
+    monkeypatch.setattr(schema_env, "get_schema_from_cache", lambda key: None)
+    monkeypatch.setattr(schema_env, "set_schema_to_cache", lambda key, value: None)
 
     assert await server.read_resource() == "SCHEMA"
     assert render_threads and render_threads[0] != threading.get_ident()
@@ -126,9 +127,9 @@ async def test_table_resource_works_without_metadata_obj(sqlite_engine, monkeypa
             return super().__getattribute__(name)
 
     stub = _NoMetadataSource(sqlite_engine, ["items"])
-    monkeypatch.setattr(server, "get_db_engine", lambda: sqlite_engine)
-    monkeypatch.setattr(server, "get_db_source", lambda: stub)
-    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
+    monkeypatch.setattr(state, "get_db_engine", lambda: sqlite_engine)
+    monkeypatch.setattr(state, "get_db_source", lambda: stub)
+    monkeypatch.setattr(state, "is_shutting_down", lambda: False)
     output = await server.read_table_resource("items")
     assert output.splitlines()[0] == "id,name"
     assert len(output.splitlines()) == 1001
@@ -148,9 +149,9 @@ async def test_table_resource_qualified_name_renders_schema(monkeypatch):
             executed["sql"] = sql_query
             return [(1, 2.0)], ["greptime_timestamp", "greptime_value"]
 
-    monkeypatch.setattr(server, "get_db_engine", lambda: engine)
-    monkeypatch.setattr(server, "get_db_source", lambda: _Source())
-    monkeypatch.setattr(server, "is_shutting_down", lambda: False)
+    monkeypatch.setattr(state, "get_db_engine", lambda: engine)
+    monkeypatch.setattr(state, "get_db_source", lambda: _Source())
+    monkeypatch.setattr(state, "is_shutting_down", lambda: False)
     output = await server.read_table_resource("cockroach_metrics.sql_ddl_count_total")
     assert "FROM cockroach_metrics.sql_ddl_count_total" in executed["sql"]
     assert "LIMIT 1000" in executed["sql"]

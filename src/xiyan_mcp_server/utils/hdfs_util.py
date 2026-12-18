@@ -4,7 +4,6 @@
 """HDFS 上传工具模块"""
 
 import datetime
-import json
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -183,7 +182,7 @@ class HDFSUploader:
         Raises:
             subprocess.CalledProcessError: HDFS 操作失败时抛出
         """
-        filename = Path(remote_file_path).name
+        Path(remote_file_path)  # 保留原调用（参数类型非法时在此抛出 TypeError）
         remote_cmd = (
             f"{self.hadoop_home}/bin/hdfs dfs -mkdir -p {hdfs_dest} && "
             f"{self.hadoop_home}/bin/hdfs dfs -put {remote_file_path} {hdfs_dest}/ && "

@@ -11,7 +11,6 @@
 import asyncio
 import hashlib
 import logging
-import re
 import threading
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse

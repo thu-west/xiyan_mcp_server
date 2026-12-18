@@ -44,7 +44,7 @@ def read_json_file(path, filter_func=None):
                 if filter_func is not None:
                     json_data = list(filter(filter_func, json_data))
                 return json_data
-            except Exception as e:
+            except Exception:
                 f.seek(0)
                 lines = f.readlines()
                 json_list = [json.loads(line.strip(

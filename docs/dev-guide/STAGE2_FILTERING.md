@@ -197,4 +197,4 @@ get_data(query="...", stage2_enabled=True, stage1_n=30, stage2_m=3)
 - Stage2 实现：`src/xiyan_mcp_server/utils/stage2_filter.py`
 - 检索编排：`src/xiyan_mcp_server/utils/schema_retriever.py`（`retrieve_and_build`）
 - 追踪写入：`src/xiyan_mcp_server/utils/query_tracker.py`
-- 工具入口：`src/xiyan_mcp_server/server.py`（`get_data` / `query_and_upload_to_hdfs`）
+- 工具入口：`src/xiyan_mcp_server/server.py`（`get_data` / `query_and_upload_to_hdfs` 注册），实现在 `query_flow.py` / `hdfs_flow.py`

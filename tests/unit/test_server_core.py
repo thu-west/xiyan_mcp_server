@@ -3,10 +3,12 @@
 import pytest
 import yaml
 
-from xiyan_mcp_server.server import (
+from xiyan_mcp_server.config import (
     _expand_env_vars,
     get_yml_config,
     validate_config,
+)
+from xiyan_mcp_server.sql_pipeline import (
     _inject_limit,
     format_result,
 )

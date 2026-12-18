@@ -10,11 +10,22 @@ from pathlib import Path
 import pytest
 
 SRC_DIR = Path(__file__).parent.parent.parent / "src" / "xiyan_mcp_server"
-SERVER_PY = SRC_DIR / "server.py"
+SERVER_PY = SRC_DIR / "sql_pipeline.py"
+PROMPTS_PY = SRC_DIR / "prompts.py"
 
 
 def _read_server_source() -> str:
     return SERVER_PY.read_text(encoding="utf-8")
+
+
+def _read_prompts_source() -> str:
+    """提示词文本集中在 prompts.py"""
+    return PROMPTS_PY.read_text(encoding="utf-8")
+
+
+def _read_pipeline_and_prompts_source() -> str:
+    """流水线逻辑在 sql_pipeline.py，提示词文本在 prompts.py，两者合并后检查"""
+    return _read_server_source() + "\n" + _read_prompts_source()
 
 
 # ── 方言规则（dialect_rules）集成测试 ─────────────────────────────
@@ -24,10 +35,10 @@ class TestDialectRules:
 
     @classmethod
     def setup_class(cls):
-        cls.source = _read_server_source()
-        # 提取 dialect_rules 字符串内容
-        # 从 "dialect_rules = \"\"\"" 到下一个 "\"\"\""
-        m = re.search(r'dialect_rules = """(.*?)"""', cls.source, re.DOTALL)
+        cls.source = _read_prompts_source()
+        # 提取 GREPTIMEDB_DIALECT_RULES 字符串内容
+        # 从 "GREPTIMEDB_DIALECT_RULES = \"\"\"" 到下一个 "\"\"\""
+        m = re.search(r'GREPTIMEDB_DIALECT_RULES = """(.*?)"""', cls.source, re.DOTALL)
         cls.rules = m.group(1) if m else ""
 
     def test_rules_not_empty(self):
@@ -126,12 +137,12 @@ class TestFunctionNotFoundFixPrompt:
 
     @classmethod
     def setup_class(cls):
-        cls.source = _read_server_source()
+        cls.source = _read_prompts_source()
         cls.prompt = cls._extract_fn_prompt()
 
     @classmethod
     def _extract_fn_prompt(cls):
-        """提取 function_not_found 对应的 PROMPT_VARIANTS 条目"""
+        """提取 function_not_found 对应的 SQL_FIX_PROMPT_VARIANTS 条目"""
         # 从 "function_not_found": ( ... ), 匹配到下一个 ),
         m = re.search(
             r'"function_not_found":\s*\((.*?)\n\s*\),',
@@ -265,8 +276,8 @@ class TestPromptOptimizationChanges:
 
     @classmethod
     def setup_class(cls):
-        cls.source = _read_server_source()
-        m = re.search(r'dialect_rules = """(.*?)"""', cls.source, re.DOTALL)
+        cls.source = _read_pipeline_and_prompts_source()
+        m = re.search(r'GREPTIMEDB_DIALECT_RULES = """(.*?)"""', cls.source, re.DOTALL)
         cls.rules = m.group(1) if m else ""
 
     def test_intersect_except_prohibited(self):
@@ -309,7 +320,7 @@ class TestPromptOptimizationChanges:
     def test_table_not_found_injects_candidates(self):
         """Task 4: table_not_found 应注入候选表名列表"""
         assert "difflib" in self.source, "应导入 difflib"
-        assert "_FULL_TABLE_LIST" in self.source
+        assert "FULL_TABLE_LIST" in self.source
         assert "get_close_matches" in self.source
 
     def test_column_not_found_injects_valid_fields(self):

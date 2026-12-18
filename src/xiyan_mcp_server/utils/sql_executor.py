@@ -13,7 +13,7 @@ import concurrent.futures
 import logging
 import threading
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from ..runtime import DEFAULT_MAX_RESULT_ROWS, Deadline, DeadlineExceeded
 

@@ -61,9 +61,9 @@ class GreptimeDBSource:
                 logger.warning(f"Schema 缓存加载失败，回退到 init_mschema: {e}")
 
         # 回退：原有逻辑（只加载表名，不加载列信息）
-        logger.info(f"GreptimeDBSource: 开始调用 init_mschema")
+        logger.info("GreptimeDBSource: 开始调用 init_mschema")
         self.init_mschema()
-        logger.info(f"GreptimeDBSource.__init__ 完成")
+        logger.info("GreptimeDBSource.__init__ 完成")
 
     def _get_schema_cache_path(self) -> Optional[str]:
         """根据 system_prefix 派生缓存文件路径
@@ -104,7 +104,7 @@ class GreptimeDBSource:
         注意：由于数据库中可能有大量表（2343+），我们只获取表列表，
         不在初始化时获取列信息和示例值。这些信息会在需要时通过 Schema 过滤延迟加载。
         """
-        logger.info(f"init_mschema: 开始获取表列表")
+        logger.info("init_mschema: 开始获取表列表")
         # 获取所有匹配前缀的库和表列表
         tables_with_schema = self._get_table_names_with_schema()
         logger.info(f"init_mschema: 找到 {len(tables_with_schema)} 个表")
@@ -204,11 +204,11 @@ class GreptimeDBSource:
             """)
             params = {"schema": self._db_name}
 
-        logger.info(f"_get_table_names_with_schema: 开始执行查询")
+        logger.info("_get_table_names_with_schema: 开始执行查询")
         with self._engine.connect() as conn:
-            logger.info(f"_get_table_names_with_schema: 连接成功，执行查询")
+            logger.info("_get_table_names_with_schema: 连接成功，执行查询")
             result = conn.execute(query, params)
-            logger.info(f"_get_table_names_with_schema: 查询成功，获取结果")
+            logger.info("_get_table_names_with_schema: 查询成功，获取结果")
             tables = [(row[0], row[1]) for row in result]
             logger.info(f"_get_table_names_with_schema: 返回 {len(tables)} 个表")
             return tables

@@ -4,7 +4,7 @@ Embedding 服务模块
 支持 ModelScope 本地模型和 API 两种模式，用于文本向量化。
 """
 import logging
-from typing import List, Optional
+from typing import List
 import numpy as np
 import requests
 from requests.adapters import HTTPAdapter
@@ -75,7 +75,7 @@ class EmbeddingService:
             if self.model_name.startswith("iic/") or self.model_name.startswith("damo/"):
                 # ModelScope 模型
                 try:
-                    from modelscope.models import Model
+                    from modelscope.models import Model  # noqa: F401  保留：导入失败时走下方回退分支
                     from modelscope.pipelines import pipeline
                     
                     self._model = pipeline(
