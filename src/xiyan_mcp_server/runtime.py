@@ -63,6 +63,9 @@ class Deadline:
         """等待协程完成，超时则取消并抛出 DeadlineExceeded"""
         remaining = self.remaining()
         if remaining <= 0:
+            # 已超时，协程不会再被调度：关闭它，避免 "coroutine was never awaited"
+            if asyncio.iscoroutine(coro):
+                coro.close()
             raise DeadlineExceeded("请求处理超时")
         try:
             return await asyncio.wait_for(coro, timeout=remaining)

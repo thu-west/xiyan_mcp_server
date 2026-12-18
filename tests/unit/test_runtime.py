@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import inspect
 import time
 
 import pytest
@@ -85,8 +86,11 @@ class TestDeadline:
         d = Deadline.after(0.0)
         time.sleep(0.001)
 
+        coro = asyncio.sleep(0)
         with pytest.raises(DeadlineExceeded):
-            await d.wait_or_timeout(asyncio.sleep(0))
+            await d.wait_or_timeout(coro)
+        # 已超时时协程被关闭，不会留下 "coroutine was never awaited"
+        assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
 
 
 # ═══════════════════════════════════════════════════════════
