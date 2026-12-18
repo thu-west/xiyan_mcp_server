@@ -1,10 +1,9 @@
 """查询追踪记录的拼装
 
-get_data 与 query_and_upload_to_hdfs 交给异步 tracker 的记录大部分字段相同，
-差异通过参数表达：
-- get_data：记录 format、result_preview，以及二级筛选的 stage1_tables / stage2_tables / stage2_model；
-- query_and_upload_to_hdfs：记录 hdfs_path。
-记录的键顺序与重构前保持一致（tracker 按顺序写成 JSONL）。
+get_data 与 query_and_upload_to_hdfs 交给异步 tracker 的记录字段相同，只有一处差异：
+- get_data 记录 format；
+- query_and_upload_to_hdfs 记录 hdfs_path。
+两者都在 dialect 之后；记录的键顺序固定（tracker 按顺序写成 JSONL）。
 """
 
 from datetime import datetime
@@ -28,8 +27,6 @@ def build_query_record(
     run_tag: Optional[str],
     format_type: Optional[str] = _UNSET,
     hdfs_path: Optional[str] = _UNSET,
-    include_result_preview: bool = False,
-    include_stage2_details: bool = False,
 ) -> Dict[str, Any]:
     """拼装一条交给异步 tracker 的查询记录
 
@@ -43,8 +40,6 @@ def build_query_record(
         run_tag: 实验运行标签
         format_type: 传入时记录 "format" 字段（get_data）
         hdfs_path: 传入时记录 "hdfs_path" 字段（query_and_upload_to_hdfs）
-        include_result_preview: 是否记录 result_preview（结果前 3 行）
-        include_stage2_details: 是否记录 stage1_tables / stage2_tables / stage2_model
     """
     retries_data = tracking.get("retries", [])
     # 根据修复历史判断最终成功/失败
@@ -81,10 +76,7 @@ def build_query_record(
         "exec_error": tracking.get("exec_error"),
         "error_type": tracking.get("error_type"),
         "result_rows": result_rows,
-    })
-    if include_result_preview:
-        record["result_preview"] = result_preview
-    record.update({
+        "result_preview": result_preview,
         "retry_count": len(retries_data),
         "retries": retries_data,
         "total_latency_ms": tracking.get("total_latency_ms", 0),
@@ -96,14 +88,9 @@ def build_query_record(
         "stage2_enabled": retrieval_meta.get("stage2_enabled"),
         "stage1_top_n": retrieval_meta.get("stage1_top_n"),
         "stage2_top_m": retrieval_meta.get("stage2_top_m"),
-    })
-    if include_stage2_details:
-        record.update({
-            "stage1_tables": retrieval_meta.get("stage1_tables"),
-            "stage2_tables": retrieval_meta.get("stage2_tables"),
-            "stage2_model": retrieval_meta.get("stage2_model"),
-        })
-    record.update({
+        "stage1_tables": retrieval_meta.get("stage1_tables"),
+        "stage2_tables": retrieval_meta.get("stage2_tables"),
+        "stage2_model": retrieval_meta.get("stage2_model"),
         "run_tag": run_tag,
         "limit_injected": tracking.get("limit_injected"),
     })

@@ -63,6 +63,9 @@ class Deadline:
         """等待协程完成，超时则取消并抛出 DeadlineExceeded"""
         remaining = self.remaining()
         if remaining <= 0:
+            # 已超时，协程不会再被调度：关闭它，避免 "coroutine was never awaited"
+            if asyncio.iscoroutine(coro):
+                coro.close()
             raise DeadlineExceeded("请求处理超时")
         try:
             return await asyncio.wait_for(coro, timeout=remaining)
@@ -78,12 +81,14 @@ class ErrorCode(str, Enum):
     OVERLOADED = "OVERLOADED"
     DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED"
     SERVER_DRAINING = "SERVER_DRAINING"
+    NOT_READY = "NOT_READY"
 
 
 ERROR_MESSAGES = {
     ErrorCode.OVERLOADED: "错误[OVERLOADED]: 服务繁忙，请稍后重试",
     ErrorCode.DEADLINE_EXCEEDED: "错误[DEADLINE_EXCEEDED]: 请求处理超时",
     ErrorCode.SERVER_DRAINING: "错误[SERVER_DRAINING]: 服务器正在关闭，暂时不接受新请求",
+    ErrorCode.NOT_READY: "错误[NOT_READY]: 服务尚未就绪，请稍后重试",
 }
 
 

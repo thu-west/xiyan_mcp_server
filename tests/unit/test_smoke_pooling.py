@@ -5,7 +5,7 @@
   1. 静态结构验证（AST）：所有改造点是否落到代码
   2. 单元功能验证：get_sql_executor 单例、SQL 执行、超时、OpenAI 客户端缓存
   3. 线程安全验证：50 线程并发只创建 1 个 executor / client
-  4. 性能对比：旧实现 vs 新实现的耗时
+  4. 性能对比：旧实现 vs 新实现的耗时（只打印，不断言）
   5. API/接口兼容性：函数签名不变
 
 运行方式：
@@ -18,7 +18,6 @@ import sys
 import os
 import threading
 import time
-import unittest
 from pathlib import Path
 
 # SRC_DIR 通过 conftest.py 自动注入 sys.path（仅 pytest 模式）
@@ -34,7 +33,16 @@ WARN = "\033[93m⚠\033[0m"
 
 
 def check(name, condition, detail=""):
+    """打印检查结果；不满足时抛 AssertionError，让 pytest 判失败"""
     status = PASS if condition else FAIL
+    print(f"  {status} {name}{(' — ' + detail) if detail else ''}")
+    assert condition, f"{name}{(' — ' + detail) if detail else ''}"
+    return condition
+
+
+def report(name, condition, detail=""):
+    """只打印、不断言：用于受机器负载影响的计时类观察"""
+    status = PASS if condition else WARN
     print(f"  {status} {name}{(' — ' + detail) if detail else ''}")
     return condition
 
@@ -124,25 +132,21 @@ def test_static_structure():
     check("EmbeddingService 使用 HTTPAdapter", "HTTPAdapter" in src4)
     check("EmbeddingService 使用 self._session.post", "self._session.post" in src4)
 
-    # 1.5 server.py 必须导入并使用新函数
-    print("\n[1.5] server.py 必须有 get_db_source 和 shutdown_sql_executor")
-    src5 = (SRC_DIR / "xiyan_mcp_server/server.py").read_text()
+    # 1.5 数据源单例：state.get_db_source 是唯一创建 db_source 的地方
+    print("\n[1.5] state.py 的 get_db_source 单例，工具流程都通过它取数据源")
+    src5 = (SRC_DIR / "xiyan_mcp_server/state.py").read_text()
     tree5 = ast.parse(src5)
     func_names5 = {
         n.name for n in ast.walk(tree5)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    check("get_db_source 函数存在", "get_db_source" in func_names5)
-    check("从 db_source 导入 shutdown_sql_executor", "shutdown_sql_executor" in src5)
-    check("get_db_source 被调用至少 4 次", src5.count("get_db_source()") >= 4)
-    check("shutdown_sql_executor 被调用", "shutdown_sql_executor()" in src5)
-    # 验证 create_db_source 不再被调用（除了定义）
-    create_db_source_calls = src5.count("create_db_source(") - 1  # 减去定义行
-    check(
-        "create_db_source 仅剩 1 次（get_db_source 内部）",
-        create_db_source_calls == 1,
-        f"实际 {create_db_source_calls} 次",
+    check("state.get_db_source 函数存在", "get_db_source" in func_names5)
+    get_db_source_calls = sum(
+        (SRC_DIR / "xiyan_mcp_server" / name).read_text().count("state.get_db_source()")
+        for name in ("query_flow.py", "hdfs_flow.py", "resources.py")
     )
+    check("query_flow / hdfs_flow / resources 通过 state.get_db_source() 取数据源",
+          get_db_source_calls >= 4, f"实际 {get_db_source_calls} 次")
 
     # 1.6 judge_queries.py 复用客户端
     print("\n[1.6] judge_queries.py 复用 fallback client")
@@ -497,7 +501,7 @@ def test_performance():
 
     speedup = old_time / new_time if new_time > 0 else 0
     saved_ms = (old_time - new_time) * 1000
-    check(
+    report(
         f"性能提升 {speedup:.2f}x（节省 {saved_ms:.1f}ms / {N} 次）",
         speedup >= 1.2,
         f"speedup={speedup:.2f}x",
@@ -544,44 +548,21 @@ def test_api_compatibility():
         and sig2.parameters['args'].kind == inspect.Parameter.VAR_KEYWORD,
     )
 
-    # 5.3 get_db_source 返回 db_source 对象
-    print("\n[5.3] server.py 中 create_db_source 调用点检查")
-    server_src = (SRC_DIR / "xiyan_mcp_server/server.py").read_text()
+    # 5.3 create_db_source 只在 get_db_source 内部调用
+    print("\n[5.3] state.py 中 create_db_source 调用点检查")
+    state_src = (SRC_DIR / "xiyan_mcp_server/state.py").read_text()
     # 用 AST 精确定位调用点（排除定义）
-    tree_srv = ast.parse(server_src)
-    call_sites = []
-    for n in ast.walk(tree_srv):
-        if isinstance(n, ast.Call):
-            # 检查被调用的是 create_db_source
-            if isinstance(n.func, ast.Name) and n.func.id == 'create_db_source':
-                call_sites.append(n.lineno)
+    tree_state = ast.parse(state_src)
+    call_sites = [
+        n.lineno for n in ast.walk(tree_state)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name) and n.func.id == 'create_db_source'
+    ]
     check(
         f"create_db_source 仅有 1 次调用（get_db_source 内部），实际 {len(call_sites)} 次",
         len(call_sites) == 1,
         f"行号: {call_sites}",
     )
-
-
-# ──────────────────────────────────────────────────────────────
-# pytest 集成入口
-# ──────────────────────────────────────────────────────────────
-class TestPoolRefactorSmoke(unittest.TestCase):
-    """线程池 / 连接池改造的冒烟自测（pytest 风格）"""
-
-    def test_static_structure(self):
-        test_static_structure()
-
-    def test_unit_functionality(self):
-        test_unit_functionality()
-
-    def test_thread_safety(self):
-        test_thread_safety()
-
-    def test_performance(self):
-        test_performance()
-
-    def test_api_compatibility(self):
-        test_api_compatibility()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -592,32 +573,30 @@ def main():
     print("║  线程池 / 连接池改造 — 深度冒烟自测                              ║")
     print("╚" + "═" * 58 + "╝")
 
+    tests = [
+        ("Test 1: 静态结构", test_static_structure),
+        ("Test 2: 单元功能", test_unit_functionality),
+        ("Test 3: 线程安全", test_thread_safety),
+        ("Test 4: 性能对比", test_performance),
+        ("Test 5: API 兼容性", test_api_compatibility),
+    ]
     results = {}
-    test_static_structure()
-    results['Test 1: 静态结构'] = True
-    test_unit_functionality()
-    results['Test 2: 单元功能'] = True
-    test_thread_safety()
-    results['Test 3: 线程安全'] = True
-    try:
-        test_performance()
-        results['Test 4: 性能对比'] = True
-    except Exception as e:
-        print(f"  {FAIL} Test 4 异常: {e}")
-        results['Test 4: 性能对比'] = False
-    test_api_compatibility()
-    results['Test 5: API 兼容性'] = True
+    for name, fn in tests:
+        try:
+            fn()
+            results[name] = True
+        except AssertionError as e:
+            print(f"  {FAIL} {name} 失败: {e}")
+            results[name] = False
 
     print("\n" + "=" * 60)
     print("总览")
     print("=" * 60)
-    total_pass = sum(1 for v in results.values() if v)
-    total = len(results)
     for name, ok in results.items():
-        status = PASS if ok else FAIL
-        print(f"  {status} {name}")
-    print(f"\n  {total_pass}/{total} 测试维度通过")
+        print(f"  {PASS if ok else FAIL} {name}")
+    print(f"\n  {sum(results.values())}/{len(results)} 测试维度通过")
+    return 0 if all(results.values()) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

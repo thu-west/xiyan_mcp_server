@@ -63,3 +63,4 @@ markers = [
 # 默认只运行单元测试；集成/e2e 需显式 -m
 addopts = "-m 'not integration and not e2e' -v --tb=short"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

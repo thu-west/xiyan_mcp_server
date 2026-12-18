@@ -35,9 +35,6 @@ _shutdown_lock = threading.Lock()
 # 全局 RuntimeController（在 lifespan 中初始化）
 runtime_controller: Optional[RuntimeController] = None
 
-# 运行时组件尚未初始化时，工具返回的提示
-NOT_READY_TEXT = "服务尚未就绪，请稍后重试"
-
 # 全局 Async HDFS 上传器（在 lifespan 中初始化）
 async_hdfs_uploader: Optional[AsyncHDFSUploader] = None
 

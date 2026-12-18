@@ -53,33 +53,8 @@ GET_DATA_KEYS = [
     "limit_injected",
 ]
 
-HDFS_KEYS = [
-    "timestamp",
-    "nl_query",
-    "tool",
-    "database",
-    "dialect",
-    "hdfs_path",
-    "schema_filtered",
-    "initial_sql",
-    "exec_success",
-    "exec_error",
-    "error_type",
-    "result_rows",
-    "retry_count",
-    "retries",
-    "total_latency_ms",
-    "tables_used",
-    "fields",
-    "available_table_count",
-    "relevant_schema",
-    "filtered_table_names",
-    "stage2_enabled",
-    "stage1_top_n",
-    "stage2_top_m",
-    "run_tag",
-    "limit_injected",
-]
+# 与 get_data 记录字段相同，只是 format 换成 hdfs_path
+HDFS_KEYS = [("hdfs_path" if k == "format" else k) for k in GET_DATA_KEYS]
 
 RETRIEVAL_META = {
     "stage2_enabled": True,
@@ -306,6 +281,7 @@ async def test_hdfs_upload_success_record(env):
     assert record["exec_error"] is None
     assert record["error_type"] is None
     assert record["result_rows"] == 2
+    assert record["result_preview"] == [[1, 0.5], [2, 0.6]]
     assert record["retry_count"] == 0
     assert record["retries"] == []
     assert record["total_latency_ms"] == 77
@@ -317,6 +293,9 @@ async def test_hdfs_upload_success_record(env):
     assert record["stage2_enabled"] is True
     assert record["stage1_top_n"] == 20
     assert record["stage2_top_m"] == 5
+    assert record["stage1_tables"] == ["public.cpu", "public.mem", "public.disk"]
+    assert record["stage2_tables"] == ["public.cpu", "public.mem"]
+    assert record["stage2_model"] == "qwen-flash"
     assert record["run_tag"] == "tagH"
     assert record["limit_injected"] is False
 
@@ -354,6 +333,7 @@ async def test_hdfs_upload_failure_with_retrieval_fallback_record(env):
     assert record["exec_error"] == "no column"
     assert record["error_type"] == "column_error"
     assert record["result_rows"] == 0
+    assert record["result_preview"] is None
     assert record["retry_count"] == 1
     assert record["retries"] == retries
     assert record["total_latency_ms"] == 99
@@ -365,5 +345,8 @@ async def test_hdfs_upload_failure_with_retrieval_fallback_record(env):
     assert record["stage2_enabled"] is None
     assert record["stage1_top_n"] is None
     assert record["stage2_top_m"] is None
+    assert record["stage1_tables"] is None
+    assert record["stage2_tables"] is None
+    assert record["stage2_model"] is None
     assert record["run_tag"] is None
     assert record["limit_injected"] is None
